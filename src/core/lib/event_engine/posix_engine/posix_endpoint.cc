@@ -225,6 +225,20 @@ absl::Status PosixOSError(const PosixErrorOr<int64_t>& error_no,
       absl::StrCat(call_name, ": Wrong file descriptor generation"));
 }
 
+int ReadSliceBigAlloc() {
+  static const int kBigAlloc =
+      64 * 1024 -
+      static_cast<int>(grpc_core::GrpcMemoryAllocatorImpl::SliceRefCountSize());
+  return kBigAlloc;
+}
+
+int ReadSliceSmallAlloc() {
+  static const int kSmallAlloc =
+      8 * 1024 -
+      static_cast<int>(grpc_core::GrpcMemoryAllocatorImpl::SliceRefCountSize());
+  return kSmallAlloc;
+}
+
 }  // namespace
 
 #if defined(IOV_MAX) && IOV_MAX < 260
@@ -397,7 +411,61 @@ bool PosixEndpointImpl::TcpDoRead(absl::Status& status) {
 #endif  // GRPC_HAVE_TCP_INQ
 
     total_read_bytes += read_bytes;
-    if (inq_ == 0 || total_read_bytes == incoming_buffer_->Length()) {
+    if (inq_ == 0) {
+      break;
+    }
+    if (total_read_bytes == incoming_buffer_->Length()) {
+      if (inq_capable_ && !grpc_core::IsTcpFrameSizeTuningEnabled() &&
+          inq_ > 0 && incoming_buffer_->Count() < MAX_READ_IOVEC &&
+          memory_owner_.is_valid()) {
+        const int kBigAlloc = ReadSliceBigAlloc();
+        const int kSmallAlloc = ReadSliceSmallAlloc();
+        const size_t max_read_bytes =
+            max_read_buffer_size_ >= 0
+                ? static_cast<size_t>(max_read_buffer_size_)
+                : static_cast<size_t>(MAX_READ_IOVEC) * kBigAlloc;
+        if (total_read_bytes < max_read_bytes &&
+            memory_owner_.GetPressureInfo().pressure_control_value < 0.8) {
+          size_t refill_bytes = std::min<size_t>(
+              static_cast<size_t>(inq_), max_read_bytes - total_read_bytes);
+          const size_t big_threshold = static_cast<size_t>(kSmallAlloc * 3 / 2);
+          const bool allow_big =
+              max_read_bytes >= static_cast<size_t>(kBigAlloc);
+          const bool prefer_big =
+              allow_big && max_read_buffer_size_ < 0 &&
+              static_cast<size_t>(target_length_) >= big_threshold;
+          iov_len = 0;
+          while (refill_bytes > 0 && iov_len < MAX_READ_IOVEC &&
+                 incoming_buffer_->Count() < MAX_READ_IOVEC) {
+            const int alloc_size =
+                (allow_big && (prefer_big || refill_bytes >= big_threshold))
+                    ? kBigAlloc
+                    : kSmallAlloc;
+            const size_t new_idx = incoming_buffer_->AppendIndexed(
+                Slice(memory_owner_.MakeSlice(alloc_size)));
+            if (alloc_size == kBigAlloc) {
+              grpc_core::global_stats().IncrementTcpReadAlloc64k();
+            } else {
+              grpc_core::global_stats().IncrementTcpReadAlloc8k();
+            }
+            MutableSlice& slice = internal::SliceCast<MutableSlice>(
+                incoming_buffer_->MutableSliceAt(new_idx));
+            // MakeSlice() always returns heap-backed refcounted slices, so
+            // slice.begin() remains stable across SliceBuffer reallocation.
+            GRPC_DCHECK(slice.c_slice().refcount != nullptr);
+            iov[iov_len].iov_base = slice.begin();
+            iov[iov_len].iov_len = slice.length();
+            ++iov_len;
+            refill_bytes = refill_bytes > slice.length()
+                               ? refill_bytes - slice.length()
+                               : 0;
+          }
+          slice_idx = incoming_buffer_->Count();
+          if (iov_len > 0) {
+            continue;
+          }
+        }
+      }
       break;
     }
 
@@ -545,12 +613,20 @@ void PosixEndpointImpl::UpdateRcvLowat() {
 }
 
 void PosixEndpointImpl::MaybeMakeReadSlices() {
-  static const int kHeaderSize =
-      static_cast<int>(grpc_core::GrpcMemoryAllocatorImpl::SliceRefCountSize());
-  static const int kBigAlloc = 64 * 1024 - kHeaderSize;
-  static const int kSmallAlloc = 8 * 1024 - kHeaderSize;
   const size_t min_needed = std::max<size_t>(min_progress_size_, 1);
-  if (incoming_buffer_->Length() < min_needed) {
+  size_t inq_target = 0;
+  if (inq_ > 1 && inq_capable_ && !grpc_core::IsTcpFrameSizeTuningEnabled() &&
+      incoming_buffer_->Count() < MAX_READ_IOVEC) {
+    const size_t max_read_bytes =
+        max_read_buffer_size_ >= 0
+            ? static_cast<size_t>(max_read_buffer_size_)
+            : static_cast<size_t>(MAX_READ_IOVEC) * ReadSliceBigAlloc();
+    inq_target = std::min<size_t>(static_cast<size_t>(inq_), max_read_bytes);
+  }
+  if (incoming_buffer_->Length() < min_needed ||
+      incoming_buffer_->Length() < inq_target) {
+    const int kBigAlloc = ReadSliceBigAlloc();
+    const int kSmallAlloc = ReadSliceSmallAlloc();
     size_t allocate_length = min_needed;
     const size_t target_length = static_cast<size_t>(target_length_);
     // If memory pressure is low and we think there will be more than
@@ -560,12 +636,21 @@ void PosixEndpointImpl::MaybeMakeReadSlices() {
     if (low_memory_pressure && target_length > allocate_length) {
       allocate_length = target_length;
     }
+    bool inq_boosted = false;
+    if (low_memory_pressure && inq_target > allocate_length) {
+      allocate_length = inq_target;
+      inq_boosted = true;
+    }
+    if (incoming_buffer_->Length() >= allocate_length) {
+      return;
+    }
     size_t extra_wanted = allocate_length - incoming_buffer_->Length();
     const size_t kBigAllocSize = static_cast<size_t>(kBigAlloc);
     const size_t kSmallAllocSize = static_cast<size_t>(kSmallAlloc);
     const size_t big_threshold =
         low_memory_pressure ? kSmallAllocSize * 3 / 2 : kBigAllocSize;
-    while (extra_wanted >= big_threshold) {
+    while (extra_wanted >= big_threshold &&
+           (!inq_boosted || incoming_buffer_->Count() < MAX_READ_IOVEC)) {
       extra_wanted =
           extra_wanted > kBigAllocSize ? extra_wanted - kBigAllocSize : 0;
       incoming_buffer_->AppendIndexed(
@@ -573,7 +658,10 @@ void PosixEndpointImpl::MaybeMakeReadSlices() {
       grpc_core::global_stats().IncrementTcpReadAlloc64k();
     }
     while (incoming_buffer_->Length() < min_needed ||
-           extra_wanted >= kSmallAllocSize / 2) {
+           (extra_wanted >= kSmallAllocSize / 2 &&
+            (!inq_boosted || incoming_buffer_->Count() < MAX_READ_IOVEC)) ||
+           (low_memory_pressure && incoming_buffer_->Length() < inq_target &&
+            incoming_buffer_->Count() < MAX_READ_IOVEC)) {
       extra_wanted =
           extra_wanted > kSmallAllocSize ? extra_wanted - kSmallAllocSize : 0;
       incoming_buffer_->AppendIndexed(
