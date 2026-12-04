@@ -37,6 +37,7 @@
 #include "src/core/lib/event_engine/posix_engine/posix_interface.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
+#include "src/core/lib/resource_quota/memory_quota.h"
 #include "src/core/lib/resource_quota/resource_quota.h"
 #include "src/core/lib/slice/slice.h"
 #include "src/core/telemetry/stats.h"
@@ -46,6 +47,7 @@
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/status_helper.h"
 #include "src/core/util/sync.h"
+#include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -256,9 +258,8 @@ void TcpZerocopySendRecord::UpdateOffsetForBytesSent(size_t sending_length,
                                                      size_t actually_sent) {
   size_t trailing = sending_length - actually_sent;
   while (trailing > 0) {
-    size_t slice_length;
     out_offset_.slice_idx--;
-    slice_length = buf_.RefSlice(out_offset_.slice_idx).length();
+    const size_t slice_length = buf_[out_offset_.slice_idx].length();
     if (slice_length > trailing) {
       out_offset_.byte_idx = slice_length - trailing;
       break;
@@ -296,7 +297,7 @@ bool PosixEndpointImpl::TcpDoRead(absl::Status& status) {
   GRPC_LATENT_SEE_ALWAYS_ON_SCOPE("TcpDoRead");
 
   struct msghdr msg;
-  struct iovec iov[MAX_READ_IOVEC];
+  ABSL_ATTRIBUTE_UNINITIALIZED struct iovec iov[MAX_READ_IOVEC];
   size_t total_read_bytes = 0;
   size_t iov_len = std::min<size_t>(MAX_READ_IOVEC, incoming_buffer_->Count());
   size_t slice_idx = iov_len;
@@ -306,7 +307,7 @@ bool PosixEndpointImpl::TcpDoRead(absl::Status& status) {
 #else
   constexpr size_t cmsg_alloc_space = 24;  // CMSG_SPACE(sizeof(int))
 #endif  // GRPC_LINUX_ERRQUEUE
-  char cmsgbuf[cmsg_alloc_space];
+  ABSL_ATTRIBUTE_UNINITIALIZED char cmsgbuf[cmsg_alloc_space];
   for (size_t i = 0; i < iov_len; i++) {
     MutableSlice& slice =
         internal::SliceCast<MutableSlice>(incoming_buffer_->MutableSliceAt(i));
@@ -544,10 +545,13 @@ void PosixEndpointImpl::UpdateRcvLowat() {
 }
 
 void PosixEndpointImpl::MaybeMakeReadSlices() {
-  static const int kBigAlloc = 64 * 1024;
-  static const int kSmallAlloc = 8 * 1024;
-  if (incoming_buffer_->Length() < std::max<size_t>(min_progress_size_, 1)) {
-    size_t allocate_length = min_progress_size_;
+  static const int kHeaderSize =
+      static_cast<int>(grpc_core::GrpcMemoryAllocatorImpl::SliceRefCountSize());
+  static const int kBigAlloc = 64 * 1024 - kHeaderSize;
+  static const int kSmallAlloc = 8 * 1024 - kHeaderSize;
+  const size_t min_needed = std::max<size_t>(min_progress_size_, 1);
+  if (incoming_buffer_->Length() < min_needed) {
+    size_t allocate_length = min_needed;
     const size_t target_length = static_cast<size_t>(target_length_);
     // If memory pressure is low and we think there will be more than
     // min_progress_size bytes to read, allocate a bit more.
@@ -556,23 +560,25 @@ void PosixEndpointImpl::MaybeMakeReadSlices() {
     if (low_memory_pressure && target_length > allocate_length) {
       allocate_length = target_length;
     }
-    int extra_wanted = std::max<int>(
-        1, allocate_length - static_cast<int>(incoming_buffer_->Length()));
-    if (extra_wanted >=
-        (low_memory_pressure ? kSmallAlloc * 3 / 2 : kBigAlloc)) {
-      while (extra_wanted > 0) {
-        extra_wanted -= kBigAlloc;
-        incoming_buffer_->AppendIndexed(
-            Slice(memory_owner_.MakeSlice(kBigAlloc)));
-        grpc_core::global_stats().IncrementTcpReadAlloc64k();
-      }
-    } else {
-      while (extra_wanted > 0) {
-        extra_wanted -= kSmallAlloc;
-        incoming_buffer_->AppendIndexed(
-            Slice(memory_owner_.MakeSlice(kSmallAlloc)));
-        grpc_core::global_stats().IncrementTcpReadAlloc8k();
-      }
+    size_t extra_wanted = allocate_length - incoming_buffer_->Length();
+    const size_t kBigAllocSize = static_cast<size_t>(kBigAlloc);
+    const size_t kSmallAllocSize = static_cast<size_t>(kSmallAlloc);
+    const size_t big_threshold =
+        low_memory_pressure ? kSmallAllocSize * 3 / 2 : kBigAllocSize;
+    while (extra_wanted >= big_threshold) {
+      extra_wanted =
+          extra_wanted > kBigAllocSize ? extra_wanted - kBigAllocSize : 0;
+      incoming_buffer_->AppendIndexed(
+          Slice(memory_owner_.MakeSlice(kBigAlloc)));
+      grpc_core::global_stats().IncrementTcpReadAlloc64k();
+    }
+    while (incoming_buffer_->Length() < min_needed ||
+           extra_wanted >= kSmallAllocSize / 2) {
+      extra_wanted =
+          extra_wanted > kSmallAllocSize ? extra_wanted - kSmallAllocSize : 0;
+      incoming_buffer_->AppendIndexed(
+          Slice(memory_owner_.MakeSlice(kSmallAlloc)));
+      grpc_core::global_stats().IncrementTcpReadAlloc8k();
     }
     MaybePostReclaimer();
   }
@@ -756,7 +762,7 @@ bool PosixEndpointImpl::ProcessErrors() {
       CMSG_SPACE(sizeof(sock_extended_err) + sizeof(sockaddr_in)) +
       CMSG_SPACE(32 * NLA_ALIGN(NLA_HDRLEN + sizeof(uint64_t)));
   // Allocate aligned space for cmsgs received along with timestamps.
-  union {
+  ABSL_ATTRIBUTE_UNINITIALIZED union {
     char rbuf[cmsg_alloc_space];
     struct cmsghdr align;
   } aligned_buf;
@@ -998,7 +1004,7 @@ bool PosixEndpointImpl::DoFlushZerocopy(TcpZerocopySendRecord* record,
   // iov consumes a large space. Keep it as the last item on the stack to
   // improve locality. After all, we expect only the first elements of it
   // being populated in most cases.
-  iovec iov[MAX_WRITE_IOVEC];
+  ABSL_ATTRIBUTE_UNINITIALIZED iovec iov[MAX_WRITE_IOVEC];
   while (true) {
     PosixErrorOr<int64_t> send_status;
     sending_length = 0;
@@ -1097,7 +1103,7 @@ bool PosixEndpointImpl::TcpFlushZerocopy(TcpZerocopySendRecord* record,
 
 bool PosixEndpointImpl::TcpFlush(absl::Status& status) {
   struct msghdr msg;
-  struct iovec iov[MAX_WRITE_IOVEC];
+  ABSL_ATTRIBUTE_UNINITIALIZED struct iovec iov[MAX_WRITE_IOVEC];
   msg_iovlen_type iov_size;
   size_t sending_length;
   size_t trailing;
@@ -1178,9 +1184,9 @@ bool PosixEndpointImpl::TcpFlush(absl::Status& status) {
     bytes_counter_ += *send_result;
     trailing = sending_length - static_cast<size_t>(*send_result);
     while (trailing > 0) {
-      size_t slice_length;
       outgoing_slice_idx--;
-      slice_length = outgoing_buffer_->RefSlice(outgoing_slice_idx).length();
+      const size_t slice_length =
+          (*outgoing_buffer_)[outgoing_slice_idx].length();
       if (slice_length > trailing) {
         outgoing_byte_idx_ = slice_length - trailing;
         break;
@@ -1357,7 +1363,6 @@ PosixEndpointImpl::PosixEndpointImpl(EventHandle* handle,
     LOG(ERROR) << "getsockopt(SO_RCVLOWAT) failed: " << rcvlowat_err.StrError()
                << ", defaulting set_rcvlowat_ to " << set_rcvlowat_;
   }
-  auto peer_addr_string = posix_interface.PeerAddressString(fd);
   mem_quota_ = options.resource_quota->memory_quota();
   memory_owner_ = mem_quota_->CreateMemoryOwner();
   self_reservation_ = memory_owner_.MakeReservation(sizeof(PosixEndpointImpl));
