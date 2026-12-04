@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <memory>
+#include <vector>
 
 #include "src/core/lib/event_engine/thread_pool/thread_count.h"
 #include "src/core/lib/event_engine/thread_pool/thread_pool.h"
@@ -67,11 +68,39 @@ class WorkStealingThreadPool final : public ThreadPool {
    public:
     void Signal();
     void SignalAll();
-    // Returns whether a timeout occurred.
-    bool WaitWithTimeout(grpc_core::Duration time);
+    void EnterSearch();
+    // Transitions out of the searching state without finding work.
+    void ExitSearch();
+    // Transitions out of the searching state after popping/stealing a closure.
+    // Returns true if the caller should hand off by calling Signal() before
+    // running the closure (either because more work is known to remain, or
+    // because a concurrent Signal() set kNeedHandoff while this thread was the
+    // last active searcher).
+    bool ExitSearchFoundWork(bool has_more_work);
+    // Atomically transitions a searching worker to waiting under mu_, runs
+    // `should_abort_wait()` after a seq_cst barrier, and sleeps if false.
+    // Updates `*is_searching` to reflect whether the caller remains in the
+    // searching state on return (true on abort or non-timeout wakeup; false on
+    // timeout). Returns whether a timeout occurred.
+    template <typename ShouldAbortFn>
+    bool SleepFromSearch(grpc_core::Duration time,
+                         ShouldAbortFn&& should_abort_wait, bool* is_searching);
 
    private:
-    grpc_core::Mutex mu_;
+    static constexpr uint64_t kWaiterMask = 0xFFFFFFFFULL;
+    static constexpr uint64_t kSearchingShift = 32;
+    static constexpr uint64_t kSearchingInc = uint64_t{1} << kSearchingShift;
+    static constexpr uint64_t kSearchingMask = 0x7FFFFFFF00000000ULL;
+    static constexpr uint64_t kNeedHandoff = uint64_t{1} << 63;
+
+    // Bits [0..31]: sleeping waiters inside SleepFromSearch (under mu_).
+    // Bits [32..62]: active searching workers scanning queues.
+    // Bit 63: sticky handoff flag set lock-free by Signal() when
+    //         waiters > 0 && searching > 0.
+    // Invariant: (state_ & kSearchingMask) == 0 ==> (state_ & kNeedHandoff) ==
+    // 0.
+    alignas(GPR_CACHELINE_SIZE) std::atomic<uint64_t> state_{0};
+    alignas(GPR_CACHELINE_SIZE) grpc_core::Mutex mu_;
     grpc_core::CondVar cv_ ABSL_GUARDED_BY(mu_);
   };
 
@@ -82,17 +111,46 @@ class WorkStealingThreadPool final : public ThreadPool {
   // unavailable.
   class TheftRegistry {
    public:
+    TheftRegistry();
     // Allow any member of the registry to steal from the provided queue.
-    void Enroll(WorkQueue* queue) ABSL_LOCKS_EXCLUDED(mu_);
+    void Enroll(WorkQueue* queue);
     // Disallow work stealing from the provided queue.
-    void Unenroll(WorkQueue* queue) ABSL_LOCKS_EXCLUDED(mu_);
+    void Unenroll(WorkQueue* queue);
     // Returns one closure from another thread, or nullptr if none are
-    // available.
-    EventEngine::Closure* StealOne() ABSL_LOCKS_EXCLUDED(mu_);
+    // available. Skips `self_queue` and uses `shard_idx` to avoid cross-thread
+    // lock contention while iterating registered queues. If `has_more_work` is
+    // non-null and a closure is stolen, sets `*has_more_work` to whether the
+    // victim queue still contains work.
+    EventEngine::Closure* StealOne(size_t shard_idx, WorkQueue* self_queue,
+                                   bool* has_more_work = nullptr);
+    // Lock-free empty check across registered queues other than `self_queue`.
+    bool HasWork(size_t shard_idx, WorkQueue* self_queue);
 
    private:
-    grpc_core::Mutex mu_;
-    absl::flat_hash_set<WorkQueue*> queues_ ABSL_GUARDED_BY(mu_);
+    struct alignas(GPR_CACHELINE_SIZE) ReaderShard {
+      grpc_core::Mutex mu;
+    };
+
+    class WriteGuard {
+     public:
+      explicit WriteGuard(TheftRegistry* registry)
+          : registry_(registry), write_lock_(registry->write_mu_) {
+        registry_->LockAllReaders();
+      }
+      ~WriteGuard() { registry_->UnlockAllReaders(); }
+
+     private:
+      TheftRegistry* registry_;
+      grpc_core::MutexLock write_lock_;
+    };
+
+    void LockAllReaders() ABSL_NO_THREAD_SAFETY_ANALYSIS;
+    void UnlockAllReaders() ABSL_NO_THREAD_SAFETY_ANALYSIS;
+
+    grpc_core::Mutex write_mu_;
+    const size_t num_reader_shards_;
+    std::unique_ptr<ReaderShard[]> reader_locks_;
+    std::vector<WorkQueue*> queues_;
   };
 
   // An implementation of the ThreadPool

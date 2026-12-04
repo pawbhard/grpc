@@ -17,6 +17,7 @@
 #include <grpc/support/port_platform.h>
 #include <stddef.h>
 
+#include <atomic>
 #include <deque>
 
 #include "src/core/lib/event_engine/work_queue/work_queue.h"
@@ -61,6 +62,7 @@ class BasicWorkQueue : public WorkQueue {
  private:
   mutable grpc_core::Mutex mu_;
   std::deque<EventEngine::Closure*> q_ ABSL_GUARDED_BY(mu_);
+  std::atomic<size_t> size_{0};
   const void* const owner_ = nullptr;
 };
 

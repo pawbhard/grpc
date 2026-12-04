@@ -25,39 +25,44 @@ namespace grpc_event_engine::experimental {
 BasicWorkQueue::BasicWorkQueue(void* owner) : owner_(owner) {}
 
 bool BasicWorkQueue::Empty() const {
-  grpc_core::MutexLock lock(mu_);
-  return q_.empty();
+  return size_.load(std::memory_order_acquire) == 0;
 }
 
 size_t BasicWorkQueue::Size() const {
-  grpc_core::MutexLock lock(mu_);
-  return q_.size();
+  return size_.load(std::memory_order_acquire);
 }
 
 EventEngine::Closure* BasicWorkQueue::PopMostRecent() {
+  if (size_.load(std::memory_order_acquire) == 0) return nullptr;
   grpc_core::MutexLock lock(mu_);
   if (q_.empty()) return nullptr;
   auto tmp = q_.back();
   q_.pop_back();
+  size_.store(q_.size(), std::memory_order_release);
   return tmp;
 }
 
 EventEngine::Closure* BasicWorkQueue::PopOldest() {
+  if (size_.load(std::memory_order_acquire) == 0) return nullptr;
   grpc_core::MutexLock lock(mu_);
   if (q_.empty()) return nullptr;
   auto tmp = q_.front();
   q_.pop_front();
+  size_.store(q_.size(), std::memory_order_release);
   return tmp;
 }
 
 void BasicWorkQueue::Add(EventEngine::Closure* closure) {
   grpc_core::MutexLock lock(mu_);
   q_.push_back(closure);
+  size_.store(q_.size(), std::memory_order_release);
 }
 
 void BasicWorkQueue::Add(absl::AnyInvocable<void()> invocable) {
+  auto* closure = SelfDeletingClosure::Create(std::move(invocable));
   grpc_core::MutexLock lock(mu_);
-  q_.push_back(SelfDeletingClosure::Create(std::move(invocable)));
+  q_.push_back(closure);
+  size_.store(q_.size(), std::memory_order_release);
 }
 
 }  // namespace grpc_event_engine::experimental

@@ -17,10 +17,12 @@
 //
 #include "src/core/lib/event_engine/thread_pool/work_stealing_thread_pool.h"
 
+#include <grpc/support/cpu.h>
 #include <grpc/support/port_platform.h>
 #include <grpc/support/thd_id.h>
 #include <inttypes.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -202,24 +204,68 @@ void WorkStealingThreadPool::Run(EventEngine::Closure* closure) {
 
 // -------- WorkStealingThreadPool::TheftRegistry --------
 
+WorkStealingThreadPool::TheftRegistry::TheftRegistry()
+    : num_reader_shards_(std::clamp<size_t>(gpr_cpu_num_cores(), 2u, 64u)),
+      reader_locks_(std::make_unique<ReaderShard[]>(num_reader_shards_)) {}
+
+void WorkStealingThreadPool::TheftRegistry::LockAllReaders() {
+  for (size_t i = 0; i < num_reader_shards_; ++i) {
+    reader_locks_[i].mu.lock();
+  }
+}
+
+void WorkStealingThreadPool::TheftRegistry::UnlockAllReaders() {
+  for (size_t i = num_reader_shards_; i > 0; --i) {
+    reader_locks_[i - 1].mu.unlock();
+  }
+}
+
 void WorkStealingThreadPool::TheftRegistry::Enroll(WorkQueue* queue) {
-  grpc_core::MutexLock lock(mu_);
-  queues_.emplace(queue);
+  WriteGuard guard(this);
+  if (std::find(queues_.begin(), queues_.end(), queue) == queues_.end()) {
+    queues_.push_back(queue);
+  }
 }
 
 void WorkStealingThreadPool::TheftRegistry::Unenroll(WorkQueue* queue) {
-  grpc_core::MutexLock lock(mu_);
-  queues_.erase(queue);
+  WriteGuard guard(this);
+  auto it = std::find(queues_.begin(), queues_.end(), queue);
+  if (it != queues_.end()) {
+    *it = queues_.back();
+    queues_.pop_back();
+  }
 }
 
-EventEngine::Closure* WorkStealingThreadPool::TheftRegistry::StealOne() {
-  grpc_core::MutexLock lock(mu_);
-  EventEngine::Closure* closure;
-  for (auto* queue : queues_) {
-    closure = queue->PopMostRecent();
-    if (closure != nullptr) return closure;
+EventEngine::Closure* WorkStealingThreadPool::TheftRegistry::StealOne(
+    size_t shard_idx, WorkQueue* self_queue, bool* has_more_work) {
+  grpc_core::MutexLock lock(reader_locks_[shard_idx % num_reader_shards_].mu);
+  const size_t n = queues_.size();
+  if (n == 0) return nullptr;
+  thread_local size_t next_start = shard_idx;
+  const size_t offset = next_start++ % n;
+  for (size_t i = 0; i < n; ++i) {
+    WorkQueue* queue = queues_[(offset + i) % n];
+    if (queue == self_queue) continue;
+    EventEngine::Closure* closure = queue->PopMostRecent();
+    if (closure != nullptr) {
+      if (has_more_work != nullptr) {
+        *has_more_work = !queue->Empty();
+      }
+      return closure;
+    }
   }
   return nullptr;
+}
+
+bool WorkStealingThreadPool::TheftRegistry::HasWork(size_t shard_idx,
+                                                    WorkQueue* self_queue) {
+  grpc_core::MutexLock lock(reader_locks_[shard_idx % num_reader_shards_].mu);
+  for (WorkQueue* queue : queues_) {
+    if (queue != self_queue && !queue->Empty()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 #if GRPC_ENABLE_FORK_SUPPORT
@@ -313,11 +359,11 @@ void WorkStealingThreadPool::WorkStealingThreadPoolImpl::SetForking(
 }
 
 bool WorkStealingThreadPool::WorkStealingThreadPoolImpl::IsForking() {
-  return forking_.load(std::memory_order_relaxed);
+  return forking_.load(std::memory_order_acquire);
 }
 
 bool WorkStealingThreadPool::WorkStealingThreadPoolImpl::IsShutdown() {
-  return shutdown_.load(std::memory_order_relaxed);
+  return shutdown_.load(std::memory_order_acquire);
 }
 
 bool WorkStealingThreadPool::WorkStealingThreadPoolImpl::IsQuiesced() {
@@ -432,7 +478,8 @@ void WorkStealingThreadPool::WorkStealingThreadPoolImpl::Lifeguard::
         backoff_.Reset();
       }
       // Sleep for a bit.
-      pool_->work_signal()->WaitWithTimeout(backoff_.NextAttemptDelay());
+      lifeguard_should_shut_down_->WaitForNotificationWithTimeout(
+          absl::Milliseconds(backoff_.NextAttemptDelay().millis()));
       continue;
     }
     lifeguard_should_shut_down_->WaitForNotificationWithTimeout(
@@ -496,6 +543,142 @@ bool WorkStealingThreadPool::WorkStealingThreadPoolImpl::Lifeguard::
   // Tell the lifeguard to monitor the pool more closely.
   backoff_.Reset();
   return true;
+}
+
+// -------- WorkStealingThreadPool::WorkSignal --------
+
+void WorkStealingThreadPool::WorkSignal::EnterSearch() {
+  state_.fetch_add(kSearchingInc, std::memory_order_relaxed);
+}
+
+void WorkStealingThreadPool::WorkSignal::ExitSearch() {
+  uint64_t s = state_.load(std::memory_order_relaxed);
+  while (true) {
+    const uint64_t searching = (s & kSearchingMask) >> kSearchingShift;
+    GRPC_DCHECK_GT(searching, 0u);
+    uint64_t next = s - kSearchingInc;
+    if (searching == 1) {
+      next &= ~kNeedHandoff;
+    }
+    if (state_.compare_exchange_weak(s, next, std::memory_order_relaxed,
+                                     std::memory_order_relaxed)) {
+      return;
+    }
+  }
+}
+
+bool WorkStealingThreadPool::WorkSignal::ExitSearchFoundWork(
+    bool has_more_work) {
+  uint64_t s = state_.load(std::memory_order_relaxed);
+  while (true) {
+    const uint64_t searching = (s & kSearchingMask) >> kSearchingShift;
+    GRPC_DCHECK_GT(searching, 0u);
+    uint64_t next = s - kSearchingInc;
+    const bool was_last_searcher = (searching == 1);
+    if (was_last_searcher) {
+      next &= ~kNeedHandoff;
+    }
+    if (state_.compare_exchange_weak(s, next, std::memory_order_acq_rel,
+                                     std::memory_order_relaxed)) {
+      return has_more_work || (was_last_searcher && (s & kNeedHandoff) != 0);
+    }
+  }
+}
+
+template <typename ShouldAbortFn>
+bool WorkStealingThreadPool::WorkSignal::SleepFromSearch(
+    grpc_core::Duration time, ShouldAbortFn&& should_abort_wait,
+    bool* is_searching) {
+  grpc_core::MutexLock lock(mu_);
+  // Atomically transition searching -= 1, waiters += 1, and clear kNeedHandoff
+  // if this was the last searcher, then issue a seq_cst fence before the final
+  // queue scan so concurrent Signal()/SignalAll() cannot miss this sleeper.
+  uint64_t s = state_.load(std::memory_order_relaxed);
+  while (true) {
+    const uint64_t searching = (s & kSearchingMask) >> kSearchingShift;
+    GRPC_DCHECK_GT(searching, 0u);
+    uint64_t next = s + uint64_t{1} - kSearchingInc;
+    if (searching == 1) {
+      next &= ~kNeedHandoff;
+    }
+    if (state_.compare_exchange_weak(s, next, std::memory_order_acq_rel,
+                                     std::memory_order_relaxed)) {
+      break;
+    }
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (should_abort_wait()) {
+    state_.fetch_add(kSearchingInc - uint64_t{1}, std::memory_order_relaxed);
+    *is_searching = true;
+    return false;
+  }
+  bool timed_out = cv_.WaitWithTimeout(&mu_, absl::Milliseconds(time.millis()));
+  if (!timed_out) {
+    // Re-enter searching atomically while exiting wait so concurrent Signal()
+    // calls immediately see an active searcher.
+    [[maybe_unused]] uint64_t w_prev = state_.fetch_add(
+        kSearchingInc - uint64_t{1}, std::memory_order_acq_rel);
+    GRPC_DCHECK_GT(w_prev & kWaiterMask, 0u);
+    *is_searching = true;
+  } else {
+    [[maybe_unused]] uint64_t w_prev =
+        state_.fetch_sub(1, std::memory_order_relaxed);
+    GRPC_DCHECK_GT(w_prev & kWaiterMask, 0u);
+    *is_searching = false;
+  }
+  return timed_out;
+}
+
+void WorkStealingThreadPool::WorkSignal::Signal() {
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  uint64_t s = state_.load(std::memory_order_relaxed);
+  while (true) {
+    if ((s & kWaiterMask) == 0) {
+      return;
+    }
+    if ((s & kSearchingMask) == 0) {
+      break;
+    }
+    if ((s & kNeedHandoff) != 0) {
+      return;
+    }
+    if (state_.compare_exchange_weak(s, s | kNeedHandoff,
+                                     std::memory_order_acq_rel,
+                                     std::memory_order_relaxed)) {
+      return;
+    }
+  }
+  grpc_core::MutexLock lock(mu_);
+  uint64_t cur = state_.load(std::memory_order_relaxed);
+  while (true) {
+    if ((cur & kWaiterMask) == 0) {
+      return;
+    }
+    if ((cur & kSearchingMask) == 0) {
+      cv_.Signal();
+      return;
+    }
+    if ((cur & kNeedHandoff) != 0) {
+      return;
+    }
+    if (state_.compare_exchange_weak(cur, cur | kNeedHandoff,
+                                     std::memory_order_acq_rel,
+                                     std::memory_order_relaxed)) {
+      return;
+    }
+  }
+}
+
+void WorkStealingThreadPool::WorkSignal::SignalAll() {
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if ((state_.load(std::memory_order_relaxed) & kWaiterMask) == 0) {
+    return;
+  }
+  grpc_core::MutexLock lock(mu_);
+  if ((state_.load(std::memory_order_relaxed) & kWaiterMask) == 0) {
+    return;
+  }
+  cv_.SignalAll();
 }
 
 // -------- WorkStealingThreadPool::ThreadState --------
@@ -571,40 +754,82 @@ bool WorkStealingThreadPool::ThreadState::Step() {
   bool should_run_again = false;
   auto start_time = std::chrono::steady_clock::now();
   // Wait until work is available or until shut down.
-  while (!pool_->IsForking()) {
-    // Pull from the global queue next
-    // TODO(hork): consider an empty check for performance wins. Depends on the
-    // queue implementation, the BasicWorkQueue takes two locks when you do an
-    // empty check then pop.
-    closure = pool_->queue()->PopMostRecent();
-    if (closure != nullptr) {
-      should_run_again = true;
-      break;
-    };
-    // Try stealing if the queue is empty
-    closure = pool_->theft_registry()->StealOne();
-    if (closure != nullptr) {
-      should_run_again = true;
-      break;
+  class SearchScope {
+   public:
+    explicit SearchScope(WorkSignal* signal) : signal_(signal) {}
+    ~SearchScope() {
+      if (searching_) signal_->ExitSearch();
     }
-    // No closures were retrieved from anywhere.
-    // Quit the thread if the pool has been shut down.
-    if (pool_->IsShutdown()) break;
-    bool timed_out =
-        pool_->work_signal()->WaitWithTimeout(backoff_.NextAttemptDelay());
-    if (pool_->IsForking() || pool_->IsShutdown()) break;
-    // Quit a thread if the pool has more than it requires, and this thread
-    // has been idle long enough.
-    if (timed_out &&
-        pool_->living_thread_count()->count() > pool_->reserve_threads() &&
-        std::chrono::steady_clock::now() - start_time > kIdleThreadLimit) {
-      return false;
+    void EnsureSearching() {
+      if (!searching_) {
+        signal_->EnterSearch();
+        searching_ = true;
+      }
+    }
+    bool ExitFoundWork(bool has_more_work) {
+      GRPC_DCHECK(searching_);
+      searching_ = false;
+      return signal_->ExitSearchFoundWork(has_more_work);
+    }
+    bool* searching_ptr() { return &searching_; }
+
+   private:
+    WorkSignal* signal_;
+    bool searching_ = false;
+  };
+
+  bool handoff_signal = false;
+  {
+    SearchScope search(pool_->work_signal());
+    while (!pool_->IsForking()) {
+      search.EnsureSearching();
+      // Pull from the global queue next
+      closure = pool_->queue()->PopMostRecent();
+      if (closure != nullptr) {
+        handoff_signal = search.ExitFoundWork(!pool_->queue()->Empty());
+        should_run_again = true;
+        break;
+      }
+      // Try stealing if the queue is empty
+      bool stolen_has_more = false;
+      closure = pool_->theft_registry()->StealOne(
+          busy_count_idx_, g_local_queue, &stolen_has_more);
+      if (closure != nullptr) {
+        handoff_signal =
+            search.ExitFoundWork(stolen_has_more || !pool_->queue()->Empty());
+        should_run_again = true;
+        break;
+      }
+      // No closures were retrieved from anywhere.
+      // Quit the thread if the pool has been shut down.
+      if (pool_->IsShutdown()) break;
+
+      bool timed_out = pool_->work_signal()->SleepFromSearch(
+          backoff_.NextAttemptDelay(),
+          [this]() {
+            return pool_->IsForking() || pool_->IsShutdown() ||
+                   !pool_->queue()->Empty() ||
+                   pool_->theft_registry()->HasWork(busy_count_idx_,
+                                                    g_local_queue);
+          },
+          search.searching_ptr());
+      if (pool_->IsForking() || pool_->IsShutdown()) break;
+      // Quit a thread if the pool has more than it requires, and this thread
+      // has been idle long enough.
+      if (timed_out &&
+          pool_->living_thread_count()->count() > pool_->reserve_threads() &&
+          std::chrono::steady_clock::now() - start_time > kIdleThreadLimit) {
+        return false;
+      }
     }
   }
   if (pool_->IsForking()) {
     // save the closure since we aren't going to execute it.
     if (closure != nullptr) g_local_queue->Add(closure);
     return false;
+  }
+  if (handoff_signal) {
+    pool_->work_signal()->Signal();
   }
   if (closure != nullptr) {
     auto busy =
@@ -638,24 +863,6 @@ void WorkStealingThreadPool::ThreadState::FinishDraining() {
     }
     break;
   }
-}
-
-// -------- WorkStealingThreadPool::WorkSignal --------
-
-void WorkStealingThreadPool::WorkSignal::Signal() {
-  grpc_core::MutexLock lock(mu_);
-  cv_.Signal();
-}
-
-void WorkStealingThreadPool::WorkSignal::SignalAll() {
-  grpc_core::MutexLock lock(mu_);
-  cv_.SignalAll();
-}
-
-bool WorkStealingThreadPool::WorkSignal::WaitWithTimeout(
-    grpc_core::Duration time) {
-  grpc_core::MutexLock lock(mu_);
-  return cv_.WaitWithTimeout(&mu_, absl::Milliseconds(time.millis()));
 }
 
 }  // namespace grpc_event_engine::experimental
