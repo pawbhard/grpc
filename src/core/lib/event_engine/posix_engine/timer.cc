@@ -105,6 +105,12 @@ void TimerList::NoteDeadlineChange(Shard* shard) {
 
 void TimerList::TimerInit(Timer* timer, grpc_core::Timestamp deadline,
                           experimental::EventEngine::Closure* closure) {
+  TimerInit(timer, host_->Now(), deadline, closure);
+}
+
+void TimerList::TimerInit(Timer* timer, grpc_core::Timestamp now,
+                          grpc_core::Timestamp deadline,
+                          experimental::EventEngine::Closure* closure) {
   bool is_first_timer = false;
   Shard* shard = &shards_[grpc_core::HashPointer(timer, num_shards_)];
   timer->closure = closure;
@@ -117,7 +123,6 @@ void TimerList::TimerInit(Timer* timer, grpc_core::Timestamp deadline,
   {
     grpc_core::MutexLock lock(shard->mu);
     timer->pending = true;
-    grpc_core::Timestamp now = host_->Now();
     if (deadline <= now) {
       deadline = now;
     }

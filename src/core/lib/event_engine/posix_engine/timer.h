@@ -79,6 +79,11 @@ class TimerList {
   // grpc_core::Timestamp::InfFuture().
   void TimerInit(Timer* timer, grpc_core::Timestamp deadline,
                  experimental::EventEngine::Closure* closure);
+  // Same as above, using a caller-supplied `now` timestamp to avoid redundant
+  // clock reads on hot paths.
+  void TimerInit(Timer* timer, grpc_core::Timestamp now,
+                 grpc_core::Timestamp deadline,
+                 experimental::EventEngine::Closure* closure);
 
   // Cancel a Timer.
   // Returns false if the timer cannot be canceled. This will happen if the
@@ -109,7 +114,7 @@ class TimerList {
   // stats maintained in 'stats' and the relevant timers are then moved from the
   // 'list' to 'heap'.
   //
-  struct Shard {
+  struct alignas(GPR_CACHELINE_SIZE) Shard {
     Shard();
 
     grpc_core::Timestamp ComputeMinDeadline() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu);

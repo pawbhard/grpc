@@ -50,6 +50,9 @@ class TimerManager final {
 
   void TimerInit(Timer* timer, grpc_core::Timestamp deadline,
                  experimental::EventEngine::Closure* closure);
+  void TimerInit(Timer* timer, grpc_core::Timestamp now,
+                 grpc_core::Timestamp deadline,
+                 experimental::EventEngine::Closure* closure);
   bool TimerCancel(Timer* timer);
 
   static bool IsTimerManagerThread();

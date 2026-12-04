@@ -419,11 +419,15 @@ PosixEventEngine::PosixEventEngine(const Options& options,
                                    std::shared_ptr<PosixEventPoller> poller)
     : connection_shards_(options.connection_shards),
       poller_(std::move(poller)),
+      num_timer_shards_(grpc_core::Clamp(2 * gpr_cpu_num_cores(), 1u, 32u)),
+      timer_shards_(std::make_unique<TimerShard[]>(num_timer_shards_)),
       executor_(MakeThreadPool(options.reserve_threads)),
       timer_manager_(std::make_shared<TimerManager>(executor_)) {}
 
 PosixEventEngine::PosixEventEngine(const Options& options)
     : connection_shards_(options.connection_shards),
+      num_timer_shards_(grpc_core::Clamp(2 * gpr_cpu_num_cores(), 1u, 32u)),
+      timer_shards_(std::make_unique<TimerShard[]>(num_timer_shards_)),
       executor_(MakeThreadPool(options.reserve_threads)),
       timer_manager_(std::make_shared<TimerManager>(executor_)) {
   poller_ = grpc_event_engine::experimental::MakeDefaultPoller(executor_);
@@ -442,62 +446,87 @@ struct PosixEventEngine::ClosureData final : public EventEngine::Closure {
     GRPC_TRACE_LOG(event_engine, INFO)
         << "PosixEventEngine:" << engine << " executing callback:" << handle;
     {
-      grpc_core::MutexLock lock(engine->mu_);
-      engine->known_handles_.erase(handle);
+      TimerShard& shard = engine->TimerShardFor(handle);
+      grpc_core::MutexLock lock(shard.mu);
+      shard.known_handles.erase(handle);
     }
     cb();
     delete this;
   }
 };
 
-void PosixEventEngine::CancelAllPendingTimers() {
-  {
-    grpc_core::MutexLock lock(mu_);
-    auto pending_handles = known_handles_;
-    for (auto handle : pending_handles) {
-      CancelInternal(handle);
+void PosixEventEngine::CancelAllPendingTimersInternal(bool log_uncleared) {
+  // Pass 1: Disallow new timer insertions across all shards before draining
+  // any shard, so callbacks destroyed in Pass 2 cannot re-insert timers.
+  for (size_t i = 0; i < num_timer_shards_; ++i) {
+    grpc_core::MutexLock lock(timer_shards_[i].mu);
+    timer_shards_[i].disallow_new_timers = true;
+  }
+  // Pass 2: Cancel and detach all pending timers per shard, deleting
+  // ClosureData outside the shard lock.
+  for (size_t i = 0; i < num_timer_shards_; ++i) {
+    std::vector<ClosureData*> to_delete;
+    {
+      TimerShard& shard = timer_shards_[i];
+      grpc_core::MutexLock lock(shard.mu);
+      if (!shard.known_handles.empty()) {
+        to_delete.reserve(shard.known_handles.size());
+        auto pending_handles = shard.known_handles;
+        for (auto handle : pending_handles) {
+          if (log_uncleared && GRPC_TRACE_FLAG_ENABLED(event_engine)) {
+            LOG(ERROR) << "(event_engine) PosixEventEngine:" << this
+                       << " uncleared TaskHandle at shutdown:"
+                       << HandleToString(handle);
+          }
+          if (ClosureData* cd = CancelInternalLocked(shard, handle)) {
+            to_delete.push_back(cd);
+          }
+        }
+      }
+      GRPC_CHECK(GPR_LIKELY(shard.known_handles.empty()));
     }
-    GRPC_CHECK(known_handles_.empty());
-    // Prevent new timers from being scheduled on this EventEngine.
-    disallow_new_timers_ = true;
+    for (ClosureData* cd : to_delete) {
+      delete cd;
+    }
   }
 }
 
+void PosixEventEngine::CancelAllPendingTimers() {
+  CancelAllPendingTimersInternal(/*log_uncleared=*/false);
+}
+
 PosixEventEngine::~PosixEventEngine() {
-  {
-    grpc_core::MutexLock lock(mu_);
-    auto pending_handles = known_handles_;
-    for (auto handle : pending_handles) {
-      if (GRPC_TRACE_FLAG_ENABLED(event_engine)) {
-        LOG(ERROR) << "(event_engine) PosixEventEngine:" << this
-                   << " uncleared TaskHandle at shutdown:"
-                   << HandleToString(handle);
-      }
-      CancelInternal(handle);
-    }
-    // Prevent new timers from being scheduled on this EventEngine.
-    disallow_new_timers_ = true;
-    GRPC_CHECK(GPR_LIKELY(known_handles_.empty()));
-  }
+  CancelAllPendingTimersInternal(/*log_uncleared=*/true);
 #if defined(GRPC_POSIX_SOCKET_TCP)
-  polling_cycle_.reset();
+  ResetPollCycle();
 #endif  // defined(GRPC_POSIX_SOCKET_TCP)
   timer_manager_->Shutdown();
   executor_->Quiesce();
 }
 
 bool PosixEventEngine::Cancel(EventEngine::TaskHandle handle) {
-  grpc_core::MutexLock lock(mu_);
-  return CancelInternal(handle);
+  if (handle == TaskHandle::kInvalid) return false;
+  TimerShard& shard = TimerShardFor(handle);
+  ClosureData* to_delete = nullptr;
+  {
+    grpc_core::MutexLock lock(shard.mu);
+    to_delete = CancelInternalLocked(shard, handle);
+  }
+  if (to_delete != nullptr) {
+    delete to_delete;
+    return true;
+  }
+  return false;
 }
 
-bool PosixEventEngine::CancelInternal(EventEngine::TaskHandle handle) {
-  if (!known_handles_.contains(handle)) return false;
+PosixEventEngine::ClosureData* PosixEventEngine::CancelInternalLocked(
+    TimerShard& shard, EventEngine::TaskHandle handle) {
+  auto it = shard.known_handles.find(handle);
+  if (it == shard.known_handles.end()) return nullptr;
   auto* cd = reinterpret_cast<ClosureData*>(handle.keys[0]);
   bool r = timer_manager_->TimerCancel(&cd->timer);
-  known_handles_.erase(handle);
-  if (r) delete cd;
-  return r;
+  shard.known_handles.erase(it);
+  return r ? cd : nullptr;
 }
 
 EventEngine::TaskHandle PosixEventEngine::RunAfter(
@@ -524,24 +553,31 @@ EventEngine::TaskHandle PosixEventEngine::RunAfterInternal(
     Run(std::move(cb));
     return TaskHandle::kInvalid;
   }
-  auto when_ts = ToTimestamp(timer_manager_->Now(), when);
+  const auto now = timer_manager_->Now();
+  const auto when_ts = ToTimestamp(now, when);
   auto* cd = new ClosureData;
   cd->cb = std::move(cb);
   cd->engine = this;
-  EventEngine::TaskHandle handle{reinterpret_cast<intptr_t>(cd),
-                                 aba_token_.fetch_add(1)};
-  grpc_core::MutexLock lock(mu_);
-  if (disallow_new_timers_) {
-    delete cd;
-    // Return handle and don't schedule the callback. The caller will see a
-    // valid handle but it cannot be cancelled since it was not scheduled.
-    return handle;
-  }
-  known_handles_.insert(handle);
+  EventEngine::TaskHandle handle{
+      reinterpret_cast<intptr_t>(cd),
+      aba_token_.fetch_add(1, std::memory_order_relaxed)};
   cd->handle = handle;
-  GRPC_TRACE_LOG(event_engine, INFO)
-      << "PosixEventEngine:" << this << " scheduling callback:" << handle;
-  timer_manager_->TimerInit(&cd->timer, when_ts, cd);
+  TimerShard& shard = TimerShardFor(handle);
+  bool disallowed = false;
+  {
+    grpc_core::MutexLock lock(shard.mu);
+    if (shard.disallow_new_timers) {
+      disallowed = true;
+    } else {
+      shard.known_handles.insert(handle);
+      GRPC_TRACE_LOG(event_engine, INFO)
+          << "PosixEventEngine:" << this << " scheduling callback:" << handle;
+      timer_manager_->TimerInit(&cd->timer, now, when_ts, cd);
+    }
+  }
+  if (disallowed) {
+    delete cd;
+  }
   return handle;
 }
 
@@ -874,13 +910,13 @@ void PosixEventEngine::SchedulePoller() {
   if (poller_ == nullptr) {
     return;
   }
-  grpc_core::MutexLock lock(mu_);
+  grpc_core::MutexLock lock(polling_cycle_mu_);
   GRPC_CHECK(!polling_cycle_.has_value());
   polling_cycle_.emplace(executor_, poller_);
 }
 
 void PosixEventEngine::ResetPollCycle() {
-  grpc_core::MutexLock lock(mu_);
+  grpc_core::MutexLock lock(polling_cycle_mu_);
   polling_cycle_.reset();
 }
 

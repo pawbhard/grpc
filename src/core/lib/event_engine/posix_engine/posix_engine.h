@@ -205,7 +205,24 @@ class PosixEventEngine final : public PosixEventEngineWithFdSupport {
 
   explicit PosixEventEngine(const Options& options);
 
-  bool CancelInternal(TaskHandle handle) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  struct alignas(GPR_CACHELINE_SIZE) TimerShard {
+    grpc_core::Mutex mu;
+    bool disallow_new_timers ABSL_GUARDED_BY(mu) = false;
+    TaskHandleSet known_handles ABSL_GUARDED_BY(mu);
+  };
+
+  TimerShard& TimerShardFor(TaskHandle handle) {
+    return timer_shards_[grpc_core::HashPointer(
+        reinterpret_cast<void*>(handle.keys[0]), num_timer_shards_)];
+  }
+
+  // Cancels `handle` if present in `shard.known_handles`. Returns the
+  // ClosureData to be deleted by the caller outside `shard.mu`, or nullptr if
+  // the timer was not cancelled.
+  ClosureData* CancelInternalLocked(TimerShard& shard, TaskHandle handle)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(shard.mu);
+
+  void CancelAllPendingTimersInternal(bool log_uncleared);
 
 #ifdef GRPC_POSIX_SOCKET_TCP
   // Constructs an EventEngine which has a shared ownership of the poller. Use
@@ -258,8 +275,9 @@ class PosixEventEngine final : public PosixEventEngineWithFdSupport {
   std::atomic<int64_t> last_connection_id_{1};
   std::shared_ptr<grpc_event_engine::experimental::PosixEventPoller> poller_;
 
+  grpc_core::Mutex polling_cycle_mu_;
   // Ensures there's ever only one of these.
-  std::optional<PollingCycle> polling_cycle_ ABSL_GUARDED_BY(&mu_);
+  std::optional<PollingCycle> polling_cycle_ ABSL_GUARDED_BY(polling_cycle_mu_);
 #endif  // GRPC_POSIX_SOCKET_TCP
 
   EventEngine::TaskHandle RunAfterInternal(Duration when,
@@ -269,9 +287,8 @@ class PosixEventEngine final : public PosixEventEngineWithFdSupport {
   void AfterForkInChild();
 #endif
 
-  grpc_core::Mutex mu_;
-  bool disallow_new_timers_ ABSL_GUARDED_BY(mu_) = false;
-  TaskHandleSet known_handles_ ABSL_GUARDED_BY(mu_);
+  const size_t num_timer_shards_;
+  std::unique_ptr<TimerShard[]> timer_shards_;
   std::atomic<intptr_t> aba_token_{0};
 #if GRPC_ARES == 1 && defined(GRPC_POSIX_SOCKET_ARES_EV_DRIVER)
 

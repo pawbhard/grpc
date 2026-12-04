@@ -97,6 +97,12 @@ grpc_core::Timestamp TimerManager::Host::Now() {
 
 void TimerManager::TimerInit(Timer* timer, grpc_core::Timestamp deadline,
                              experimental::EventEngine::Closure* closure) {
+  TimerInit(timer, host_.Now(), deadline, closure);
+}
+
+void TimerManager::TimerInit(Timer* timer, grpc_core::Timestamp now,
+                             grpc_core::Timestamp deadline,
+                             experimental::EventEngine::Closure* closure) {
   if (GRPC_TRACE_FLAG_ENABLED(timer)) {
     grpc_core::MutexLock lock(mu_);
     if (state_ != TimerManager::State::kRunning) {
@@ -105,7 +111,7 @@ void TimerManager::TimerInit(Timer* timer, grpc_core::Timestamp deadline,
                  << " after TimerManager has been shut down.";
     }
   }
-  timer_list_->TimerInit(timer, deadline, closure);
+  timer_list_->TimerInit(timer, now, deadline, closure);
 }
 
 bool TimerManager::TimerCancel(Timer* timer) {
