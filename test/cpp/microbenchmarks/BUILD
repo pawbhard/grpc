@@ -99,6 +99,37 @@ grpc_cc_benchmark(
 )
 
 grpc_cc_benchmark(
+    name = "bm_event_engine",
+    srcs = ["bm_event_engine.cc"],
+    external_deps = [
+        "absl/base:core_headers",
+        "absl/status",
+        "absl/status:statusor",
+        "absl/strings:str_format",
+        "absl/synchronization",
+        "absl/time",
+    ],
+    deps = [
+        ":helpers",
+        "//:channel_arg_names",
+        "//:event_engine_base_hdrs",
+        "//:gpr",
+        "//:grpc++_base",
+        "//:grpc_public_hdrs",
+        "//src/core:channel_args",
+        "//src/core:channel_args_endpoint_config",
+        "//src/core:default_event_engine",
+        "//src/core:event_engine_tcp_socket_utils",
+        "//src/core:grpc_check",
+        "//src/core:memory_quota",
+        "//src/core:notification",
+        "//src/core:resource_quota",
+        "//test/core/test_util:grpc_test_util",
+        "//test/cpp/util:test_config",
+    ],
+)
+
+grpc_cc_benchmark(
     name = "bm_thread_pool",
     srcs = ["bm_thread_pool.cc"],
     external_deps = [
