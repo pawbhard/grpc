@@ -206,7 +206,7 @@ PosixEventEngine::PollingCycle::PollingCycle(
       poller_(std::move(poller)),
       is_scheduled_(1) {
   GRPC_CHECK_NE(poller_, nullptr);
-  executor_->Run([this]() { PollerWorkInternal(); });
+  executor_->Run(&poll_closure_);
 }
 
 PosixEventEngine::PollingCycle::~PollingCycle() {
@@ -233,10 +233,11 @@ void PosixEventEngine::PollingCycle::PollerWorkInternal() {
     again = true;
   }
   if (!done_ && again) {
-    executor_->Run([this]() { PollerWorkInternal(); });
+    executor_->Run(&poll_closure_);
     ++is_scheduled_;
+  } else {
+    cond_.SignalAll();
   }
-  cond_.SignalAll();
 }
 
 void AsyncConnect::Start(EventEngine::Duration timeout) {

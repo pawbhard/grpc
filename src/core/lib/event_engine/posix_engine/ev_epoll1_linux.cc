@@ -66,18 +66,14 @@ class Epoll1EventHandle : public EventHandle {
     read_closure_.InitEvent();
     write_closure_.InitEvent();
     error_closure_.InitEvent();
-    pending_read_.store(false, std::memory_order_relaxed);
-    pending_write_.store(false, std::memory_order_relaxed);
-    pending_error_.store(false, std::memory_order_relaxed);
+    pending_actions_.store(0, std::memory_order_relaxed);
   }
   void ReInit(FileDescriptor fd) {
     fd_ = fd;
     read_closure_.InitEvent();
     write_closure_.InitEvent();
     error_closure_.InitEvent();
-    pending_read_.store(false, std::memory_order_relaxed);
-    pending_write_.store(false, std::memory_order_relaxed);
-    pending_error_.store(false, std::memory_order_relaxed);
+    pending_actions_.store(0, std::memory_order_relaxed);
   }
   Epoll1Poller* Poller() override { return poller_; }
   bool SetPendingActions(bool pending_read, bool pending_write,
@@ -87,22 +83,15 @@ class Epoll1EventHandle : public EventHandle {
     // an fd to be readable while the next instantiation of Work(...) may
     // set the fd to be writable. While the second instantiation is running,
     // ExecutePendingActions() of the first instantiation may execute in
-    // parallel and read the pending_<***>_ variables. So we need to use
-    // atomics to manipulate pending_<***>_ variables.
-
-    if (pending_read) {
-      pending_read_.store(true, std::memory_order_release);
+    // parallel and read pending_actions_. So we use an atomic bitmask.
+    const uint8_t mask = (pending_read ? kPendingRead : 0) |
+                         (pending_write ? kPendingWrite : 0) |
+                         (pending_error ? kPendingError : 0);
+    if (mask != 0) {
+      pending_actions_.fetch_or(mask, std::memory_order_release);
+      return true;
     }
-
-    if (pending_write) {
-      pending_write_.store(true, std::memory_order_release);
-    }
-
-    if (pending_error) {
-      pending_error_.store(true, std::memory_order_release);
-    }
-
-    return pending_read || pending_write || pending_error;
+    return false;
   }
   FileDescriptor WrappedFd() override { return fd_; }
   void OrphanHandle(PosixEngineClosure* on_done, FileDescriptor* release_fd,
@@ -118,13 +107,15 @@ class Epoll1EventHandle : public EventHandle {
   inline void ExecutePendingActions() {
     // These may execute in Parallel with ShutdownHandle. Thats not an issue
     // because the lockfree event implementation should be able to handle it.
-    if (pending_read_.exchange(false, std::memory_order_acq_rel)) {
+    const uint8_t actions =
+        pending_actions_.exchange(0, std::memory_order_acq_rel);
+    if (actions & kPendingRead) {
       read_closure_.SetReady();
     }
-    if (pending_write_.exchange(false, std::memory_order_acq_rel)) {
+    if (actions & kPendingWrite) {
       write_closure_.SetReady();
     }
-    if (pending_error_.exchange(false, std::memory_order_acq_rel)) {
+    if (actions & kPendingError) {
       error_closure_.SetReady();
     }
   }
@@ -135,16 +126,18 @@ class Epoll1EventHandle : public EventHandle {
   ~Epoll1EventHandle() override = default;
 
  private:
+  static constexpr uint8_t kPendingRead = 1 << 0;
+  static constexpr uint8_t kPendingWrite = 1 << 1;
+  static constexpr uint8_t kPendingError = 1 << 2;
+
   void HandleShutdownInternal(absl::Status why, bool releasing_fd);
   // See Epoll1Poller::ShutdownHandle for explanation on why a mutex is
   // required.
   grpc_core::Mutex mu_;
   FileDescriptor fd_;
-  // See Epoll1Poller::SetPendingActions for explanation on why pending_<***>_
-  // need to be atomic.
-  std::atomic<bool> pending_read_{false};
-  std::atomic<bool> pending_write_{false};
-  std::atomic<bool> pending_error_{false};
+  // See Epoll1EventHandle::SetPendingActions for explanation on why
+  // pending_actions_ needs to be atomic.
+  std::atomic<uint8_t> pending_actions_{0};
   Epoll1Poller* poller_;
   LockfreeEvent read_closure_;
   LockfreeEvent write_closure_;
@@ -205,9 +198,7 @@ void Epoll1EventHandle::OrphanHandle(PosixEngineClosure* on_done,
     write_closure_.DestroyEvent();
     error_closure_.DestroyEvent();
   }
-  pending_read_.store(false, std::memory_order_release);
-  pending_write_.store(false, std::memory_order_release);
-  pending_error_.store(false, std::memory_order_release);
+  pending_actions_.store(0, std::memory_order_release);
   {
     grpc_core::MutexLock lock(poller_->mu_);
 #ifdef GRPC_ENABLE_FORK_SUPPORT

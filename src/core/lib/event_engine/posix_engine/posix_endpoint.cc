@@ -481,12 +481,11 @@ bool PosixEndpointImpl::TcpDoRead(absl::Status& status) {
 }
 
 void PosixEndpointImpl::PerformReclamation() {
-  read_mu_.lock();
+  grpc_core::MutexLock lock(read_mu_);
   if (incoming_buffer_ != nullptr) {
     incoming_buffer_->Clear();
   }
   has_posted_reclaimer_ = false;
-  read_mu_.unlock();
 }
 
 void PosixEndpointImpl::MaybePostReclaimer() {
@@ -628,70 +627,89 @@ void PosixEndpointImpl::HandleRead(absl::Status status) {
 bool PosixEndpointImpl::Read(absl::AnyInvocable<void(absl::Status)> on_read,
                              SliceBuffer* buffer,
                              EventEngine::Endpoint::ReadArgs args) {
-  grpc_core::ReleasableMutexLock lock(read_mu_);
-  GRPC_TRACE_LOG(event_engine_endpoint, INFO)
-      << "Endpoint[" << this << "]: Read";
-  GRPC_CHECK(read_cb_ == nullptr);
-  incoming_buffer_ = buffer;
-  incoming_buffer_->Clear();
-  incoming_buffer_->Swap(last_read_buffer_);
-  if (grpc_core::IsTcpFrameSizeTuningEnabled()) {
-    min_progress_size_ = std::max(static_cast<int>(args.read_hint_bytes()), 1);
-  } else {
-    min_progress_size_ = 1;
-  }
-  Ref().release();
-  if (is_first_read_) {
-    read_cb_ = std::move(on_read);
-    // Endpoint read called for the very first time. Register read callback
-    // with the polling engine.
-    is_first_read_ = false;
-    lock.Release();
-    handle_->NotifyOnRead(on_read_);
-  } else if (inq_ == 0) {
-    read_cb_ = std::move(on_read);
-    lock.Release();
-    // Upper layer asked to read more but we know there is no pending data to
-    // read from previous reads. So, wait for POLLIN.
-    handle_->NotifyOnRead(on_read_);
-  } else {
-    absl::Status status;
-    MaybeMakeReadSlices();
-    if (!TcpDoRead(status)) {
-      UpdateRcvLowat();
-      read_cb_ = std::move(on_read);
-      // We've consumed the edge, request a new one.
-      lock.Release();
-      handle_->NotifyOnRead(on_read_);
-      return false;
-    }
-    if (!status.ok()) {
-      // Read failed immediately. Schedule the on_read callback to run
-      // asynchronously.
-      lock.Release();
-      engine_->Run([on_read = std::move(on_read), status, this]() mutable {
-        GRPC_TRACE_LOG(event_engine_endpoint, INFO)
-            << "Endpoint[" << this << "]: Read failed immediately: " << status;
-        on_read(status);
-      });
-      Unref();
-      return false;
-    }
-    // Update rcv lowat needs to be called at the end of the current read
-    // operation to ensure the right SO_RCVLOWAT value is set for the next read.
-    // Otherwise the next endpoint read operation may get stuck indefinitely
-    // because the previously set rcv lowat value will persist and the socket
-    // may erroneously considered to not be ready for read.
-    UpdateRcvLowat();
-    // Read succeeded immediately. Return true and don't run the on_read
-    // callback.
-    incoming_buffer_ = nullptr;
-    Unref();
+  bool result = false;
+  bool notify_on_read = false;
+  absl::Status immediate_error;
+  grpc_core::EnsureRunInExecCtx([&]() {
+    grpc_core::ReleasableMutexLock lock(read_mu_);
     GRPC_TRACE_LOG(event_engine_endpoint, INFO)
-        << "Endpoint[" << this << "]: Read succeeded immediately";
-    return true;
+        << "Endpoint[" << this << "]: Read";
+    GRPC_CHECK(read_cb_ == nullptr);
+    incoming_buffer_ = buffer;
+    incoming_buffer_->Clear();
+    incoming_buffer_->Swap(last_read_buffer_);
+    if (grpc_core::IsTcpFrameSizeTuningEnabled()) {
+      min_progress_size_ =
+          std::max(static_cast<int>(args.read_hint_bytes()), 1);
+    } else {
+      min_progress_size_ = 1;
+    }
+    if (is_first_read_) {
+      read_cb_ = std::move(on_read);
+      // Endpoint read called for the very first time. Register read callback
+      // with the polling engine.
+      is_first_read_ = false;
+      Ref().release();
+      lock.Release();
+      notify_on_read = true;
+    } else if (inq_ == 0) {
+      read_cb_ = std::move(on_read);
+      Ref().release();
+      lock.Release();
+      // Upper layer asked to read more but we know there is no pending data to
+      // read from previous reads. So, wait for POLLIN.
+      notify_on_read = true;
+    } else {
+      absl::Status status;
+      MaybeMakeReadSlices();
+      if (!TcpDoRead(status)) {
+        UpdateRcvLowat();
+        read_cb_ = std::move(on_read);
+        // We've consumed the edge, request a new one.
+        Ref().release();
+        lock.Release();
+        notify_on_read = true;
+        return;
+      }
+      if (!status.ok()) {
+        // Read failed immediately. Schedule the on_read callback to run
+        // asynchronously outside read_mu_.
+        incoming_buffer_ = nullptr;
+        immediate_error = std::move(status);
+        lock.Release();
+        return;
+      }
+      // Update rcv lowat needs to be called at the end of the current read
+      // operation to ensure the right SO_RCVLOWAT value is set for the next
+      // read. Otherwise the next endpoint read operation may get stuck
+      // indefinitely because the previously set rcv lowat value will persist
+      // and the socket may erroneously considered to not be ready for read.
+      UpdateRcvLowat();
+      // Read succeeded immediately. Return true and don't run the on_read
+      // callback.
+      incoming_buffer_ = nullptr;
+      GRPC_TRACE_LOG(event_engine_endpoint, INFO)
+          << "Endpoint[" << this << "]: Read succeeded immediately";
+      result = true;
+    }
+  });
+  if (notify_on_read) {
+    handle_->NotifyOnRead(on_read_);
+    return false;
   }
-  return false;
+  if (!immediate_error.ok()) {
+    auto engine = engine_;
+    const void* self_ptr = this;
+    engine->Run([on_read = std::move(on_read),
+                 status = std::move(immediate_error), self_ptr]() mutable {
+      GRPC_TRACE_LOG(event_engine_endpoint, INFO)
+          << "Endpoint[" << self_ptr
+          << "]: Read failed immediately: " << status;
+      on_read(status);
+    });
+    return false;
+  }
+  return result;
 }
 
 #ifdef GRPC_LINUX_ERRQUEUE

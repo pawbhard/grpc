@@ -253,10 +253,20 @@ class PosixEventEngine final : public PosixEventEngineWithFdSupport {
     ~PollingCycle();
 
    private:
+    class PollClosure final : public EventEngine::Closure {
+     public:
+      explicit PollClosure(PollingCycle* self) : self_(self) {}
+      void Run() override { self_->PollerWorkInternal(); }
+
+     private:
+      PollingCycle* self_;
+    };
+
     void PollerWorkInternal();
 
     std::shared_ptr<ThreadPool> executor_;
     std::shared_ptr<grpc_event_engine::experimental::PosixEventPoller> poller_;
+    PollClosure poll_closure_{this};
     grpc_core::Mutex mu_;
     std::atomic_bool done_{false};
     int is_scheduled_ ABSL_GUARDED_BY(&mu_) = 0;
