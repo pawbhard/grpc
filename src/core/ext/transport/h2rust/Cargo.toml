@@ -1,0 +1,23 @@
+[package]
+name = "h2rust"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Sans-I/O HTTP/2 transport for gRPC derived from Chttp2Transport.tla"
+
+[lib]
+name = "h2rust"
+crate-type = ["staticlib", "rlib"]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[lints.clippy]
+elidable_lifetime_names = "deny"
+semicolon_if_nothing_returned = "deny"
+unnecessary_semicolon = "deny"

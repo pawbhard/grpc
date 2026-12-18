@@ -59,10 +59,13 @@ CORE_END2END_TEST(Http2SingleHopTests, KeepaliveTimeout) {
   // In scenarios where keepalive_timeout is less than ping_timeout, the error
   // message should contain the keepalive timeout string. CHTTP2 doesn't
   // enforce keepalive_timeout and returns the ping_timeout error message.
+  const bool enforces_keepalive_timeout =
+      IsPh2ClientEnabled() || IsPh2ClientServerEnabled() ||
+      absl::string_view(test_config()->name).find("H2Rust") !=
+          absl::string_view::npos;
   const absl::string_view expected_substr =
-      (IsPh2ClientEnabled() || IsPh2ClientServerEnabled())
-          ? GRPC_CHTTP2_KEEPALIVE_TIMEOUT_STR
-          : GRPC_CHTTP2_PING_TIMEOUT_STR;
+      enforces_keepalive_timeout ? GRPC_CHTTP2_KEEPALIVE_TIMEOUT_STR
+                                 : GRPC_CHTTP2_PING_TIMEOUT_STR;
   EXPECT_THAT(server_status.message(), ::testing::HasSubstr(expected_substr));
 }
 

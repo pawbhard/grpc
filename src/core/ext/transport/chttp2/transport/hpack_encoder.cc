@@ -564,6 +564,7 @@ Encoder::Encoder(HPackCompressor* compressor, bool use_true_binary_metadata,
       compressor_(compressor),
       output_(output) {
   if (std::exchange(compressor_->advertise_table_size_change_, false)) {
+    compressor_->table_.NoteMutation();
     AdvertiseTableSizeChange();
   }
 }

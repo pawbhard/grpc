@@ -714,14 +714,22 @@ class SocketNode final : public BaseNode {
 
   void RecordStreamStartedFromLocal();
   void RecordStreamStartedFromRemote();
+  void RecordStreamsStartedFromRemote(uint32_t num_started);
   void RecordStreamSucceeded() {
     streams_succeeded_.fetch_add(1, std::memory_order_relaxed);
+  }
+  void RecordStreamsSucceeded(uint32_t num_succeeded) {
+    streams_succeeded_.fetch_add(num_succeeded, std::memory_order_relaxed);
   }
   void RecordStreamFailed() {
     streams_failed_.fetch_add(1, std::memory_order_relaxed);
   }
+  void RecordStreamsFailed(uint32_t num_failed) {
+    streams_failed_.fetch_add(num_failed, std::memory_order_relaxed);
+  }
   void RecordMessagesSent(uint32_t num_sent);
   void RecordMessageReceived();
+  void RecordMessagesReceived(uint32_t num_received);
   void RecordKeepaliveSent() {
     keepalives_sent_.fetch_add(1, std::memory_order_relaxed);
   }

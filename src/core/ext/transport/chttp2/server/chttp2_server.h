@@ -135,7 +135,7 @@ class NewChttp2ServerListener : public Server::ListenerInterface {
     // transport when handshaking is done successfully.
     std::variant<OrphanablePtr<HandshakingState>,
                  RefCountedPtr<grpc_chttp2_transport>,
-                 RefCountedPtr<http2::Http2ServerTransport>>
+                 RefCountedPtr<ServerTransport>>
         state_;
     bool shutdown_ = false;
   };
@@ -192,7 +192,7 @@ class NewChttp2ServerListener : public Server::ListenerInterface {
 
     // Set to the transport when handshaking completes successfully.
     std::variant<RefCountedPtr<grpc_chttp2_transport>,
-                 RefCountedPtr<http2::Http2ServerTransport>>
+                 RefCountedPtr<ServerTransport>>
         transport_;
   };
 

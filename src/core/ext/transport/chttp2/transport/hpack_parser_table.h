@@ -92,6 +92,7 @@ class HPackTable {
   // Maximum allowed size of the table currently
   uint32_t max_bytes() const { return max_bytes_; }
   uint32_t current_table_bytes() const { return current_table_bytes_; }
+  uint64_t mutation_epoch() const { return mutation_epoch_; }
 
   // Dynamic table entries, stringified
   std::string TestOnlyDynamicTableAsString() const;
@@ -180,6 +181,9 @@ class HPackTable {
   uint32_t max_bytes_ = hpack_constants::kInitialTableSize;
   // The currently agreed size of the table, according to the hpack algorithm.
   uint32_t current_table_bytes_ = hpack_constants::kInitialTableSize;
+  // Monotonic counter incremented on any dynamic table insertion, eviction, or
+  // size change.
+  uint64_t mutation_epoch_ = 0;
   // HPack table entries
   MementoRingBuffer entries_;
   // Static mementos

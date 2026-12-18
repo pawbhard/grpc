@@ -13,6 +13,8 @@
 # limitations under the License.
 
 load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load("@rules_cc//cc:defs.bzl", "cc_import")
 load(
     "//bazel:grpc_build_system.bzl",
     "grpc_add_well_known_proto_upb_targets",
@@ -76,6 +78,16 @@ config_setting(
 config_setting(
     name = "minimize_threadyness",
     values = {"define": "GRPC_MINIMIZE_THREADYNESS=1"},
+)
+
+bool_flag(
+    name = "enable_h2rust",
+    build_setting_default = True,
+)
+
+config_setting(
+    name = "h2rust_enabled",
+    flag_values = {":enable_h2rust": "True"},
 )
 
 config_setting(
@@ -10322,6 +10334,10 @@ grpc_cc_library(
     hdrs = [
         "ext/transport/chttp2/client/chttp2_connector.h",
     ],
+    defines = select({
+        ":h2rust_enabled": ["GRPC_ENABLE_H2RUST=1"],
+        "//conditions:default": [],
+    }),
     external_deps = [
         "absl/base:core_headers",
         "absl/log",
@@ -10330,6 +10346,10 @@ grpc_cc_library(
         "absl/strings",
         "absl/strings:str_format",
     ],
+    select_deps = [{
+        ":h2rust_enabled": [":grpc_transport_h2rust"],
+        "//conditions:default": [],
+    }],
     deps = [
         "channel_args",
         "channel_args_endpoint_config",
@@ -10386,6 +10406,10 @@ grpc_cc_library(
     hdrs = [
         "ext/transport/chttp2/server/chttp2_server.h",
     ],
+    defines = select({
+        ":h2rust_enabled": ["GRPC_ENABLE_H2RUST=1"],
+        "//conditions:default": [],
+    }),
     external_deps = [
         "absl/base:core_headers",
         "absl/log",
@@ -10394,6 +10418,10 @@ grpc_cc_library(
         "absl/strings",
         "absl/strings:str_format",
     ],
+    select_deps = [{
+        ":h2rust_enabled": [":grpc_transport_h2rust"],
+        "//conditions:default": [],
+    }],
     deps = [
         "channel_args",
         "channel_args_endpoint_config",
@@ -10445,6 +10473,174 @@ grpc_cc_library(
         "//:sockaddr_utils",
         "//:transport_auth_context",
         "//:uri",
+    ],
+)
+
+genrule(
+    name = "h2rust_core_gen",
+    srcs = glob(["ext/transport/h2rust/src/**/*.rs"]),
+    outs = ["libh2rust_core.a"],
+    cmd = "rustc --edition=2024 --crate-type=staticlib --crate-name=h2rust -O -C panic=abort -C codegen-units=1 -C lto=fat -C strip=debuginfo $(location ext/transport/h2rust/src/lib.rs) -o $@",
+)
+
+cc_import(
+    name = "h2rust_core",
+    static_library = ":h2rust_core_gen",
+)
+
+grpc_cc_library(
+    name = "grpc_transport_h2rust_internal",
+    srcs = [
+        "ext/transport/h2rust/compat/h2rust_helpers.cc",
+    ],
+    hdrs = [
+        "ext/transport/h2rust/compat/h2rust_allocator.h",
+        "ext/transport/h2rust/compat/h2rust_call_state.h",
+        "ext/transport/h2rust/compat/h2rust_ffi.h",
+        "ext/transport/h2rust/compat/h2rust_platform.h",
+        "ext/transport/h2rust/compat/h2rust_scheduling.h",
+    ],
+    external_deps = [
+        "absl/base:core_headers",
+        "absl/container:flat_hash_map",
+        "absl/log",
+        "absl/status",
+        "absl/strings",
+        "absl/strings:str_format",
+        "absl/synchronization",
+    ],
+    visibility = [
+        "//src/core:__pkg__",
+        "//test/core/transport/h2rust:__pkg__",
+    ],
+    deps = [
+        "//:gpr",
+        ":h2rust_core",
+        ":slice",
+        ":slice_buffer",
+        "activity",
+        "arena",
+        "call_spine",
+        "channel_args",
+        "experiments",
+        "grpc_check",
+        "http2_settings",
+        "http2_settings_manager",
+        "http2_status",
+        "internal_channel_arg_names",
+        "message",
+        "metadata",
+        "metadata_batch",
+        "no_destruct",
+        "resource_quota",
+        "status_helper",
+        "sync",
+        "time",
+        "transport_common",
+        "//:channel_arg_names",
+        "//:debug_location",
+        "//:exec_ctx",
+        "//:gpr_platform",
+        "//:grpc_base",
+        "//:ref_counted_ptr",
+    ],
+)
+
+grpc_cc_library(
+    name = "grpc_transport_h2rust",
+    srcs = [
+        "ext/transport/h2rust/compat/h2rust_client.cc",
+        "ext/transport/h2rust/compat/h2rust_controller.cc",
+        "ext/transport/h2rust/compat/h2rust_core.h",
+        "ext/transport/h2rust/compat/h2rust_events.cc",
+        "ext/transport/h2rust/compat/h2rust_hpack.cc",
+        "ext/transport/h2rust/compat/h2rust_io.cc",
+        "ext/transport/h2rust/compat/h2rust_observability.cc",
+        "ext/transport/h2rust/compat/h2rust_server.cc",
+        "ext/transport/h2rust/compat/h2rust_transport.cc",
+    ],
+    hdrs = [
+        "ext/transport/h2rust/compat/h2rust_transport.h",
+    ],
+    external_deps = [
+        "absl/base:core_headers",
+        "absl/container:flat_hash_map",
+        "absl/functional:any_invocable",
+        "absl/log",
+        "absl/random",
+        "absl/status",
+        "absl/status:statusor",
+        "absl/strings",
+        "absl/strings:str_format",
+        "absl/synchronization",
+        "absl/time",
+    ],
+    deps = [
+        "//:gpr",
+        ":grpc_transport_h2rust_internal",
+        ":h2rust_core",
+        ":poll",
+        ":slice",
+        ":slice_buffer",
+        "1999",
+        "activity",
+        "arena",
+        "bdp_estimator",
+        "call_destination",
+        "call_spine",
+        "channel_args",
+        "channelz_property_list",
+        "closure",
+        "connectivity_state",
+        "context",
+        "default_tcp_tracer",
+        "env",
+        "error",
+        "event_engine_extensions",
+        "event_engine_query_extensions",
+        "event_engine_tcp_socket_utils",
+        "experiments",
+        "grpc_check",
+        "grpc_service_config",
+        "http2_settings",
+        "http2_settings_manager",
+        "http2_stats_collector",
+        "http2_status",
+        "http2_ztrace_collector",
+        "internal_channel_arg_names",
+        "map",
+        "message",
+        "message_size_service_config",
+        "metadata",
+        "metadata_batch",
+        "metadata_info",
+        "metrics",
+        "no_destruct",
+        "ping_abuse_policy",
+        "ping_rate_policy",
+        "ref_counted",
+        "resource_quota",
+        "shared_bit_gen",
+        "status_helper",
+        "sync",
+        "tcp_tracer",
+        "time",
+        "transport_common",
+        "transport_framing_endpoint_extension",
+        "write_size_policy",
+        "//:call_tracer",
+        "//:channel_arg_names",
+        "//:channelz",
+        "//:debug_location",
+        "//:exec_ctx",
+        "//:gpr_platform",
+        "//:grpc_base",
+        "//:grpc_core_credentials_header",
+        "//:grpc_trace",
+        "//:hpack_encoder",
+        "//:hpack_parser",
+        "//:ref_counted_ptr",
+        "//:transport_auth_context",
     ],
 )
 

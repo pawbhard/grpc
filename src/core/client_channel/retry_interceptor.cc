@@ -349,6 +349,11 @@ auto RetryInterceptor::Attempt::ClientToServer() {
                          self->initiator_.SpawnPushMessage(std::move(message));
                          return Success{};
                        });
+      },
+      [self = Ref()]() {
+        // Serialize the half-close after the messages replayed on this attempt.
+        self->initiator_.SpawnFinishSends();
+        return absl::OkStatus();
       });
 }
 

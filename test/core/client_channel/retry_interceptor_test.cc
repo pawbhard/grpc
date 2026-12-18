@@ -64,6 +64,9 @@ FILTER_TEST(RetryInterceptorTest, SingleAttemptSucceeds) {
   ASSERT_TRUE(message.ok());
   ASSERT_TRUE(message.has_value());
   EXPECT_THAT(message.value(), HasMessagePayload("hello"));
+  ClientToServerNextMessage end = PullClientMessage();
+  ASSERT_TRUE(end.ok());
+  EXPECT_FALSE(end.has_value());
   PushServerTrailingMetadata(ServerMetadataFromStatus(GRPC_STATUS_OK));
 
   EXPECT_TRUE(PullServerTrailingStatus().ok());
@@ -101,6 +104,9 @@ FILTER_TEST(RetryInterceptorTest, RetriesOnRetryableStatus) {
   ASSERT_TRUE(first_message.ok());
   ASSERT_TRUE(first_message.has_value());
   EXPECT_THAT(first_message.value(), HasMessagePayload("hello"));
+  ClientToServerNextMessage first_end = PullClientMessage(*first_attempt);
+  ASSERT_TRUE(first_end.ok());
+  EXPECT_FALSE(first_end.has_value());
   PushServerTrailingMetadata(
       *first_attempt,
       ServerMetadataFromStatus(GRPC_STATUS_UNAVAILABLE, "try again"));
@@ -114,6 +120,9 @@ FILTER_TEST(RetryInterceptorTest, RetriesOnRetryableStatus) {
   ASSERT_TRUE(second_message.ok());
   ASSERT_TRUE(second_message.has_value());
   EXPECT_THAT(second_message.value(), HasMessagePayload("hello"));
+  ClientToServerNextMessage second_end = PullClientMessage(*second_attempt);
+  ASSERT_TRUE(second_end.ok());
+  EXPECT_FALSE(second_end.has_value());
   PushServerTrailingMetadata(*second_attempt,
                              ServerMetadataFromStatus(GRPC_STATUS_OK));
 

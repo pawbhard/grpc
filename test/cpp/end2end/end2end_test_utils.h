@@ -23,6 +23,9 @@
 #include <grpcpp/support/channel_arguments.h>
 
 #include "src/core/lib/experiments/experiments.h"
+#ifdef GRPC_ENABLE_H2RUST
+#include "src/core/ext/transport/h2rust/compat/h2rust_transport.h"
+#endif
 #include "absl/log/globals.h"
 #include "absl/log/log.h"
 
@@ -64,34 +67,51 @@ inline void EnableLoggingForPH2Tests() {
   }
 }
 
-inline void ApplyCommonChannelArguments(ChannelArguments& args) {
+inline bool IsPh2OrH2RustClientEnabled() {
   if (grpc_core::IsPh2ClientEnabled() ||
       grpc_core::IsPh2ClientServerEnabled()) {
+    return true;
+  }
+#ifdef GRPC_ENABLE_H2RUST
+  if (grpc_core::h2rust::ShouldEnableClient()) return true;
+#endif
+  return false;
+}
+
+inline bool IsPh2OrH2RustServerEnabled() {
+  if (grpc_core::IsPh2ServerEnabled() ||
+      grpc_core::IsPh2ClientServerEnabled()) {
+    return true;
+  }
+#ifdef GRPC_ENABLE_H2RUST
+  if (grpc_core::h2rust::ShouldEnableServer()) return true;
+#endif
+  return false;
+}
+
+inline void ApplyCommonChannelArguments(ChannelArguments& args) {
+  if (IsPh2OrH2RustClientEnabled()) {
     // TODO(tjagtap) [PH2][P5][Retry] Consider removing when bug in
     // retry_interceptor.cc is fixed.
     args.SetInt(GRPC_ARG_ENABLE_RETRIES, 0);
   }
 }
 
-#define SKIP_TEST_FOR_PH2_CLIENT(message)    \
-  if (grpc_core::IsPh2ClientEnabled() ||     \
-      grpc_core::IsPh2ClientServerEnabled()) \
-    GTEST_SKIP() << (message);
+#define SKIP_TEST_FOR_PH2_CLIENT(message) \
+  if (grpc::testing::IsPh2OrH2RustClientEnabled()) GTEST_SKIP() << (message);
 
-#define SKIP_TEST_FOR_PH2_SERVER(message)    \
-  if (grpc_core::IsPh2ServerEnabled() ||     \
-      grpc_core::IsPh2ClientServerEnabled()) \
-    GTEST_SKIP() << (message);
+#define SKIP_TEST_FOR_PH2_SERVER(message) \
+  if (grpc::testing::IsPh2OrH2RustServerEnabled()) GTEST_SKIP() << (message);
 
-#define SKIP_TEST_FOR_PH2(message) \
-  if (IsPh2Test()) GTEST_SKIP() << (message);
+#define SKIP_TEST_FOR_PH2(message)                    \
+  if (grpc::testing::IsPh2OrH2RustClientEnabled() ||  \
+      grpc::testing::IsPh2OrH2RustServerEnabled())    \
+    GTEST_SKIP() << (message);
 
 // Retry for PH2 will be implemented separately, after the PH2 Client and
 // Server rollout starts.
 #define SKIP_RETRY_TEST_FOR_PH2_CLIENT(message) \
-  if (grpc_core::IsPh2ClientEnabled() ||        \
-      grpc_core::IsPh2ClientServerEnabled())    \
-    GTEST_SKIP() << (message);
+  if (grpc::testing::IsPh2OrH2RustClientEnabled()) GTEST_SKIP() << (message);
 
 }  // namespace testing
 }  // namespace grpc

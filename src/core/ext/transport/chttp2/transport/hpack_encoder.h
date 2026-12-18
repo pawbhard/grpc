@@ -367,6 +367,7 @@ class HPackCompressor {
   uint32_t test_only_table_size() const {
     return table_.test_only_table_size();
   }
+  uint64_t table_mutation_epoch() const { return table_.mutation_epoch(); }
 
   struct EncodeHeaderOptions {
     uint32_t stream_id;

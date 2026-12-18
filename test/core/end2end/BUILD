@@ -701,3 +701,15 @@ grpc_core_end2end_test_suite(
         "//src/core:sync",
     ],
 )
+
+grpc_core_end2end_test_suite(
+    name = "end2end_h2rust",
+    config_src = "end2end_h2rust_config.cc",
+    tags = [
+        "grpc:no-internal-poller",
+        "manual",
+    ],
+    deps = [
+        "//:iomgr",
+    ],
+)

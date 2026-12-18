@@ -58,6 +58,9 @@
 // MACRO within 8-15 months.
 #include "src/core/ext/transport/chttp2/transport/http2_client_transport.h"
 #endif
+#ifdef GRPC_ENABLE_H2RUST
+#include "src/core/ext/transport/h2rust/compat/h2rust_transport.h"
+#endif
 #include "src/core/handshaker/handshaker.h"
 #include "src/core/handshaker/handshaker_registry.h"
 #include "src/core/handshaker/tcp_connect/tcp_connect_handshaker.h"
@@ -104,6 +107,41 @@ using ::grpc_event_engine::experimental::EventEngine;
 namespace {
 constexpr absl::string_view kPh2RequiresEventEngineEndpointError =
     "Closing Transport. PH2 transport requires an EventEngine endpoint";
+
+#ifndef GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
+bool ShouldEnableHttp2V3Client() {
+  bool enable = grpc_core::http2::ShouldEnablePh2Client();
+#ifdef GRPC_ENABLE_H2RUST
+  if (grpc_core::h2rust::ShouldEnableClient()) enable = true;
+#endif
+  return enable;
+}
+
+Transport* CreateAndStartHttp2V3ClientTransport(
+    std::unique_ptr<EventEngine::Endpoint> event_engine_endpoint,
+    SliceBuffer read_buffer, const ChannelArgs& args,
+    std::shared_ptr<EventEngine> event_engine_ptr,
+    absl::AnyInvocable<void(absl::StatusOr<uint32_t>)> on_receive_settings) {
+#ifdef GRPC_ENABLE_H2RUST
+  if (h2rust::ShouldEnableClient()) {
+    auto* h2r = new h2rust::H2RustClientTransport(
+        std::move(event_engine_endpoint), std::move(read_buffer), args,
+        std::move(event_engine_ptr), std::move(on_receive_settings));
+    h2r->SpawnTransportLoops();
+    return h2r;
+  }
+#endif
+  PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
+                                   std::move(read_buffer));
+  // Http2ClientTransport does not take ownership of the channel args.
+  auto* client_transport = new http2::Http2ClientTransport(
+      std::move(promise_endpoint), args, std::move(event_engine_ptr),
+      std::move(on_receive_settings));
+  GRPC_DCHECK_NE(client_transport, nullptr);
+  client_transport->SpawnTransportLoops();
+  return client_transport;
+}
+#endif  // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
 
 void NullThenSchedClosure(const DebugLocation& location, grpc_closure** closure,
                           grpc_error_handle error) {
@@ -238,26 +276,21 @@ void OldChttp2Connector::OnHandshakeDone(
                 grpc_take_wrapped_event_engine_endpoint(
                     (*result)->endpoint.release());
         GRPC_DCHECK_NE(event_engine_endpoint, nullptr);
-        // Create the PromiseEndpoint
-        PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
-                                         std::move((*result)->read_buffer));
         std::shared_ptr<grpc_event_engine::experimental::EventEngine>
             event_engine_ptr =
                 (*result)
                     ->args.GetObjectRef<
                         grpc_event_engine::experimental::EventEngine>();
-        // Http2ClientTransport does not take ownership of the channel args.
-        http2::Http2ClientTransport* client_transport =
-            new http2::Http2ClientTransport(
-                std::move(promise_endpoint), (*result)->args, event_engine_ptr,
-                [self = RefAsSubclass<OldChttp2Connector>()](
-                    absl::StatusOr<uint32_t> max_concurrent_streams) {
-                  self->OnReceiveSettings(max_concurrent_streams);
-                });
-        GRPC_DCHECK_NE(client_transport, nullptr);
-        result_->transport = client_transport;
+        auto on_recv_settings =
+            [self = RefAsSubclass<OldChttp2Connector>()](
+                absl::StatusOr<uint32_t> max_concurrent_streams) {
+              self->OnReceiveSettings(max_concurrent_streams);
+            };
+        result_->transport = CreateAndStartHttp2V3ClientTransport(
+            std::move(event_engine_endpoint), std::move((*result)->read_buffer),
+            (*result)->args, std::move(event_engine_ptr),
+            std::move(on_recv_settings));
         result_->channel_args = std::move((*result)->args);
-        client_transport->SpawnTransportLoops();
         timer_handle_ = event_engine_->RunAfter(
             args_.deadline - Timestamp::Now(),
             [self = RefAsSubclass<OldChttp2Connector>()]() mutable {
@@ -456,24 +489,17 @@ void Chttp2Connector::OnHandshakeDone(absl::StatusOr<HandshakerArgs*> result) {
                 grpc_take_wrapped_event_engine_endpoint(
                     (*result)->endpoint.release());
         GRPC_DCHECK_NE(event_engine_endpoint, nullptr);
-        // Create the PromiseEndpoint
-        PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
-                                         std::move((*result)->read_buffer));
         std::shared_ptr<grpc_event_engine::experimental::EventEngine>
             event_engine_ptr =
                 (*result)
                     ->args.GetObjectRef<
                         grpc_event_engine::experimental::EventEngine>();
-        // Http2ClientTransport does not take ownership of the channel args.
-        http2::Http2ClientTransport* client_transport =
-            new http2::Http2ClientTransport(std::move(promise_endpoint),
-                                            (*result)->args, event_engine_ptr,
-                                            /*on_receive_settings=*/nullptr);
-        GRPC_DCHECK_NE(client_transport, nullptr);
-        result_->transport = client_transport;
+        result_->transport = CreateAndStartHttp2V3ClientTransport(
+            std::move(event_engine_endpoint), std::move((*result)->read_buffer),
+            (*result)->args, std::move(event_engine_ptr),
+            /*on_receive_settings=*/nullptr);
         result_->channel_args = (*result)->args.Remove(
             Http2SettingsHandshakeResult::ChannelArgName());
-        client_transport->SpawnTransportLoops();
       }
     }
 #endif  // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
@@ -497,7 +523,7 @@ absl::StatusOr<grpc_channel*> CreateHttp2Channel(std::string target,
   // 8-15 months.
   const bool is_v3 = false;
 #else
-  const bool is_v3 = grpc_core::http2::ShouldEnablePh2Client();
+  const bool is_v3 = ShouldEnableHttp2V3Client();
 #endif  // GRPC_EXPERIMENTAL_TEMPORARILY_DISABLE_PH2
   ClientChannelFactory* factory;
   if (IsServerConnectionManagementEnabled()) {

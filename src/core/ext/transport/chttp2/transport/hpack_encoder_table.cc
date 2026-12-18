@@ -29,6 +29,7 @@ uint32_t HPackEncoderTable::AllocateIndex(size_t element_size) {
   GRPC_DCHECK_LE(element_size, MaxEntrySize());
 
   if (element_size > max_table_size_) {
+    ++mutation_epoch_;
     while (table_size_ > 0) {
       EvictOne();
     }
@@ -46,6 +47,7 @@ uint32_t HPackEncoderTable::AllocateIndex(size_t element_size) {
       static_cast<uint16_t>(element_size);
   table_size_ += element_size;
   table_elems_++;
+  ++mutation_epoch_;
 
   return new_index;
 }
@@ -54,6 +56,7 @@ bool HPackEncoderTable::SetMaxSize(uint32_t max_table_size) {
   if (max_table_size == max_table_size_) {
     return false;
   }
+  ++mutation_epoch_;
   while (table_size_ > 0 && table_size_ > max_table_size) {
     EvictOne();
   }

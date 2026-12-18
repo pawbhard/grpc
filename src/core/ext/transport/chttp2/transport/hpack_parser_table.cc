@@ -123,6 +123,7 @@ void HPackTable::EvictOne() {
   auto first_entry = entries_.PopOne();
   GRPC_CHECK(first_entry.md.transport_size() <= mem_used_);
   mem_used_ -= first_entry.md.transport_size();
+  ++mutation_epoch_;
 }
 
 void HPackTable::SetHttp2StatsCollector(
@@ -139,6 +140,7 @@ void HPackTable::SetMaxBytes(uint32_t max_bytes) {
     EvictOne();
   }
   max_bytes_ = max_bytes;
+  ++mutation_epoch_;
 }
 
 bool HPackTable::SetCurrentTableSize(uint32_t bytes) {
@@ -149,6 +151,7 @@ bool HPackTable::SetCurrentTableSize(uint32_t bytes) {
     EvictOne();
   }
   current_table_bytes_ = bytes;
+  ++mutation_epoch_;
   uint32_t new_cap = std::max(hpack_constants::EntriesForBytes(bytes),
                               hpack_constants::kInitialTableEntries);
   entries_.Rebuild(new_cap);
@@ -173,6 +176,7 @@ bool HPackTable::Add(Memento md) {
   // copy the finalized entry in
   mem_used_ += md.md.transport_size();
   entries_.Put(std::move(md));
+  ++mutation_epoch_;
   return true;
 }
 
@@ -184,6 +188,7 @@ void HPackTable::AddLargerThanCurrentTableSize() {
   // attempt to add an entry larger than the entire table causes
   // the table to be emptied of all existing entries, and results in an
   // empty table.
+  ++mutation_epoch_;
   while (entries_.num_entries()) {
     EvictOne();
   }

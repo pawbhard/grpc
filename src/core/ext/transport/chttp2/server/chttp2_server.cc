@@ -46,6 +46,9 @@
 #include "src/core/credentials/transport/transport_credentials.h"
 #include "src/core/ext/transport/chttp2/transport/chttp2_transport.h"
 #include "src/core/ext/transport/chttp2/transport/http2_server_transport.h"
+#ifdef GRPC_ENABLE_H2RUST
+#include "src/core/ext/transport/h2rust/compat/h2rust_transport.h"
+#endif
 #include "src/core/ext/transport/chttp2/transport/http2_settings_handshaker.h"
 #include "src/core/ext/transport/chttp2/transport/internal.h"
 #include "src/core/ext/transport/chttp2/transport/legacy_frame.h"
@@ -118,6 +121,39 @@ const char kUnixAbstractUriPrefix[] = "unix-abstract:";
 const char kVSockUriPrefix[] = "vsock:";
 
 namespace {
+bool ShouldEnableHttp2V3Server() {
+  bool enable = http2::ShouldEnablePh2Server();
+#ifdef GRPC_ENABLE_H2RUST
+  if (h2rust::ShouldEnableServer()) enable = true;
+#endif
+  return enable;
+}
+
+ServerTransport* CreateHttp2V3ServerTransport(
+    std::unique_ptr<EventEngine::Endpoint> event_engine_endpoint,
+    SliceBuffer read_buffer, const ChannelArgs& args,
+    std::shared_ptr<EventEngine> event_engine_ptr,
+    absl::AnyInvocable<void(absl::StatusOr<uint32_t>)> on_receive_settings,
+    absl::AnyInvocable<void()> on_close_callback) {
+#ifdef GRPC_ENABLE_H2RUST
+  if (h2rust::ShouldEnableServer()) {
+    auto* rq = args.GetObject<ResourceQuota>();
+    return new h2rust::H2RustServerTransport(
+        std::move(event_engine_endpoint), std::move(read_buffer), args,
+        std::move(event_engine_ptr), std::move(on_receive_settings),
+        std::move(on_close_callback),
+        rq != nullptr
+            ? rq->memory_quota()->CreateMemoryAllocator("h2rust_server")
+            : grpc_event_engine::experimental::MemoryAllocator());
+  }
+#endif
+  PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
+                                   std::move(read_buffer));
+  return new http2::Http2ServerTransport(
+      std::move(promise_endpoint), args, std::move(event_engine_ptr),
+      std::move(on_receive_settings), std::move(on_close_callback));
+}
+
 Timestamp GetConnectionDeadline(const ChannelArgs& args) {
   return Timestamp::Now() +
          std::max(
@@ -221,7 +257,7 @@ void NewChttp2ServerListener::ActiveConnection::HandshakingState::
               "Did not receive HTTP/2 settings before handshake timeout"));
         }
       },
-      [](const RefCountedPtr<http2::Http2ServerTransport>& transport) {
+      [](const RefCountedPtr<ServerTransport>& transport) {
         if (GPR_LIKELY(transport != nullptr)) {
           transport->DisconnectWithError(absl::UnavailableError(
               "Did not receive HTTP/2 settings before handshake timeout"));
@@ -298,32 +334,31 @@ void NewChttp2ServerListener::ActiveConnection::HandshakingState::
       if (GPR_UNLIKELY(event_engine_endpoint == nullptr)) {
         LOG(ERROR) << "Failed to take endpoint.";
       } else {
-        PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
-                                         std::move((*result)->read_buffer));
         std::shared_ptr<EventEngine> event_engine_ptr =
             (*result)->args.GetObjectRef<EventEngine>();
         // Use notify_on_receive_settings callback to enforce the
         // handshake deadline.
-        auto* ph2_transport = new http2::Http2ServerTransport(
-            std::move(promise_endpoint), (*result)->args,
-            std::move(event_engine_ptr),
-            [self = Ref()](absl::StatusOr<uint32_t>) {
-              self->OnReceiveSettings();
-            },
-            [connection = connection_->RefAsSubclass<ActiveConnection>()]() {
-              connection->OnClose();
-            });
+        auto on_recv_settings = [self = Ref()](absl::StatusOr<uint32_t>) {
+          self->OnReceiveSettings();
+        };
+        auto on_close = [connection =
+                             connection_->RefAsSubclass<ActiveConnection>()]() {
+          connection->OnClose();
+        };
+        ServerTransport* v3_transport = CreateHttp2V3ServerTransport(
+            std::move(event_engine_endpoint), std::move((*result)->read_buffer),
+            (*result)->args, std::move(event_engine_ptr),
+            std::move(on_recv_settings), std::move(on_close));
         // CloseTransport() runs on_close_callback whether SetupTransport()
-        // succeeds or orphans ph2_transport on failure.
+        // succeeds or orphans v3_transport on failure.
         registered_on_close = true;
         // SetupTransport will spawn the initial transport promises.
         grpc_error_handle channel_init_err =
             connection_->listener_state_->server()->SetupTransport(
-                ph2_transport, accepting_pollset_, (*result)->args);
+                v3_transport, accepting_pollset_, (*result)->args);
         if (GPR_LIKELY(channel_init_err.ok())) {
-          ph2_transport->Ref().release();
-          connection_->state_ =
-              RefCountedPtr<http2::Http2ServerTransport>(ph2_transport);
+          v3_transport->Ref().release();
+          connection_->state_ = RefCountedPtr<ServerTransport>(v3_transport);
           timer_handle_ =
               connection_->listener_state_->event_engine()->RunAfter(
                   deadline_ - Timestamp::Now(), [self = Ref()]() mutable {
@@ -446,7 +481,7 @@ void NewChttp2ServerListener::ActiveConnection::SendGoAwayImplLocked() {
             transport->PerformOp(op);
           }
         },
-        [](const RefCountedPtr<http2::Http2ServerTransport>& transport) {
+        [](const RefCountedPtr<ServerTransport>& transport) {
           // Send a GOAWAY if the transport exists
           if (transport != nullptr) {
             grpc_transport_op* op = grpc_make_transport_op(nullptr);
@@ -481,7 +516,7 @@ void NewChttp2ServerListener::ActiveConnection::
           transport->PerformOp(op);
         }
       },
-      [](const RefCountedPtr<http2::Http2ServerTransport>& transport) {
+      [](const RefCountedPtr<ServerTransport>& transport) {
         // Disconnect immediately if the transport exists
         if (transport != nullptr) {
           grpc_transport_op* op = grpc_make_transport_op(nullptr);
@@ -623,29 +658,26 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
       if (GPR_UNLIKELY(event_engine_endpoint == nullptr)) {
         LOG(ERROR) << "Failed to take endpoint.";
       } else {
-        PromiseEndpoint promise_endpoint(std::move(event_engine_endpoint),
-                                         std::move((*result)->read_buffer));
         std::shared_ptr<EventEngine> event_engine_ptr =
             (*result)->args.GetObjectRef<EventEngine>();
-        auto* ph2_transport = new http2::Http2ServerTransport(
-            std::move(promise_endpoint), (*result)->args,
-            std::move(event_engine_ptr),
-            /*on_receive_settings=*/nullptr,
-            [self = RefAsSubclass<HandshakingConnection>()]() {
-              self->OnClose();
-            });
+        auto on_close = [self = RefAsSubclass<HandshakingConnection>()]() {
+          self->OnClose();
+        };
+        ServerTransport* v3_transport = CreateHttp2V3ServerTransport(
+            std::move(event_engine_endpoint), std::move((*result)->read_buffer),
+            (*result)->args, std::move(event_engine_ptr),
+            /*on_receive_settings=*/nullptr, std::move(on_close));
         // SetupTransport will spawn the initial transport promises.
         grpc_error_handle channel_init_err =
             listener_state_->server()->SetupTransport(
-                ph2_transport, accepting_pollset_, channel_args);
+                v3_transport, accepting_pollset_, channel_args);
         if (GPR_LIKELY(channel_init_err.ok())) {
-          ph2_transport->Ref().release();
-          transport_ =
-              RefCountedPtr<http2::Http2ServerTransport>(ph2_transport);
+          v3_transport->Ref().release();
+          transport_ = RefCountedPtr<ServerTransport>(v3_transport);
         } else {
           LOG(ERROR) << "Failed to create channel: "
                      << StatusToString(channel_init_err);
-          ph2_transport->Orphan();
+          v3_transport->Orphan();
         }
       }
     }
@@ -660,9 +692,7 @@ void NewChttp2ServerListener::HandshakingConnection::OnHandshakeDoneLocked(
       [](const RefCountedPtr<grpc_chttp2_transport>& t) {
         return t != nullptr;
       },
-      [](const RefCountedPtr<http2::Http2ServerTransport>& t) {
-        return t != nullptr;
-      });
+      [](const RefCountedPtr<ServerTransport>& t) { return t != nullptr; });
   if (!have_transport) {
     listener_state_->connection_quota()->ReleaseConnections(1);
     listener_state_->RemoveLogicalConnection(this);
@@ -698,7 +728,7 @@ void NewChttp2ServerListener::HandshakingConnection::SendGoAwayImplLocked() {
           transport->PerformOp(op);
         }
       },
-      [](const RefCountedPtr<http2::Http2ServerTransport>& transport) {
+      [](const RefCountedPtr<ServerTransport>& transport) {
         // Send a GOAWAY if the transport exists
         if (transport != nullptr) {
           grpc_transport_op* op = grpc_make_transport_op(nullptr);
@@ -733,7 +763,7 @@ void NewChttp2ServerListener::HandshakingConnection::
           transport->PerformOp(op);
         }
       },
-      [](const RefCountedPtr<http2::Http2ServerTransport>& transport) {
+      [](const RefCountedPtr<ServerTransport>& transport) {
         // Disconnect immediately if the transport exists
         if (transport != nullptr) {
           grpc_transport_op* op = grpc_make_transport_op(nullptr);
@@ -987,8 +1017,8 @@ absl::StatusOr<int> Chttp2ServerAddPort(Server* server, const char* addr,
     return GRPC_ERROR_CREATE("Invalid address: addr cannot be a nullptr.");
   }
 
-  ChannelArgs updated_args =
-      args.Set(GRPC_ARG_USE_V3_STACK, http2::ShouldEnablePh2Server());
+  const bool enable_v3 = ShouldEnableHttp2V3Server();
+  ChannelArgs updated_args = args.Set(GRPC_ARG_USE_V3_STACK, enable_v3);
   if (strncmp(addr, "external:", 9) == 0) {
     auto r =
         NewChttp2ServerListener::CreateWithAcceptor(server, addr, updated_args);
@@ -1149,7 +1179,7 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
   grpc_core::ExecCtx exec_ctx;
   grpc_core::Server* core_server = grpc_core::Server::FromC(server);
 
-  const bool is_callv3 = grpc_core::http2::ShouldEnablePh2Server();
+  const bool is_callv3 = grpc_core::ShouldEnableHttp2V3Server();
   grpc_core::ChannelArgs server_args =
       core_server->channel_args().Set(GRPC_ARG_USE_V3_STACK, is_callv3);
 
@@ -1185,15 +1215,12 @@ void grpc_server_add_channel_from_fd(grpc_server* server, int fd,
         event_engine_endpoint = grpc_event_engine::experimental::
             grpc_take_wrapped_event_engine_endpoint(server_endpoint.release());
     if (event_engine_endpoint != nullptr) {
-      grpc_core::PromiseEndpoint promise_endpoint(
-          std::move(event_engine_endpoint), grpc_core::SliceBuffer());
       std::shared_ptr<grpc_event_engine::experimental::EventEngine>
           event_engine_ptr = server_args.GetObjectRef<grpc_core::EventEngine>();
-      grpc_core::Transport* transport =
-          new grpc_core::http2::Http2ServerTransport(
-              std::move(promise_endpoint), server_args,
-              std::move(event_engine_ptr), [](absl::StatusOr<uint32_t>) {},
-              /*on_close_callback=*/nullptr);
+      grpc_core::Transport* transport = grpc_core::CreateHttp2V3ServerTransport(
+          std::move(event_engine_endpoint), grpc_core::SliceBuffer(),
+          server_args, std::move(event_engine_ptr),
+          [](absl::StatusOr<uint32_t>) {}, /*on_close_callback=*/nullptr);
       grpc_error_handle error =
           core_server->SetupTransport(transport, nullptr, server_args);
       // SetupTransport will spawn the initial transport promises.
@@ -1235,12 +1262,12 @@ absl::Status grpc_server_add_passive_listener(
         absl::StrCat("Unable to create secure server with credentials of type ",
                      credentials->type().name()));
   }
-  grpc_core::ChannelArgs args = credentials->update_arguments(
-      server->channel_args()
-          .SetObject(credentials->Ref())
-          .SetObject(std::move(sc))
-          .Set(GRPC_ARG_USE_V3_STACK,
-               grpc_core::http2::ShouldEnablePh2Server()));
+  const bool enable_v3 = grpc_core::ShouldEnableHttp2V3Server();
+  grpc_core::ChannelArgs args =
+      credentials->update_arguments(server->channel_args()
+                                        .SetObject(credentials->Ref())
+                                        .SetObject(std::move(sc))
+                                        .Set(GRPC_ARG_USE_V3_STACK, enable_v3));
   passive_listener->Init(
       server->Ref(),
       grpc_core::NewChttp2ServerListener::CreateForPassiveListener(

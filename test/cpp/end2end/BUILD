@@ -163,6 +163,10 @@ grpc_cc_library(
         "absl/log",
         "absl/log:globals",
     ],
+    select_deps = [{
+        "//src/core:h2rust_enabled": ["//src/core:grpc_transport_h2rust"],
+        "//conditions:default": [],
+    }],
     deps = [
         "//:grpc",
         "//:grpc++",

@@ -789,6 +789,12 @@ void SocketNode::RecordStreamStartedFromRemote() {
                                           std::memory_order_relaxed);
 }
 
+void SocketNode::RecordStreamsStartedFromRemote(uint32_t num_started) {
+  streams_started_.fetch_add(num_started, std::memory_order_relaxed);
+  last_remote_stream_created_cycle_.store(gpr_get_cycle_counter(),
+                                          std::memory_order_relaxed);
+}
+
 void SocketNode::RecordMessagesSent(uint32_t num_sent) {
   messages_sent_.fetch_add(num_sent, std::memory_order_relaxed);
   last_message_sent_cycle_.store(gpr_get_cycle_counter(),
@@ -797,6 +803,12 @@ void SocketNode::RecordMessagesSent(uint32_t num_sent) {
 
 void SocketNode::RecordMessageReceived() {
   messages_received_.fetch_add(1, std::memory_order_relaxed);
+  last_message_received_cycle_.store(gpr_get_cycle_counter(),
+                                     std::memory_order_relaxed);
+}
+
+void SocketNode::RecordMessagesReceived(uint32_t num_received) {
+  messages_received_.fetch_add(num_received, std::memory_order_relaxed);
   last_message_received_cycle_.store(gpr_get_cycle_counter(),
                                      std::memory_order_relaxed);
 }
