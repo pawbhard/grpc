@@ -190,6 +190,7 @@ class RingHash final : public LoadBalancingPolicy {
     void Orphan() override;
 
     size_t index() const { return index_; }
+    void set_index(size_t index) { index_ = index; }
 
     absl::Status UpdateLocked(size_t index);
 
@@ -296,6 +297,7 @@ class RingHash final : public LoadBalancingPolicy {
 
   // indicating if we are shutting down.
   bool shutdown_ = false;
+  bool update_in_progress_ = false;
 };
 
 //
@@ -645,7 +647,12 @@ void RingHash::RingHashEndpoint::OnStateUpdate(
   status_ = status;
   picker_ = std::move(picker);
   // Update the aggregated connectivity state.
-  ring_hash_->UpdateAggregatedConnectivityStateLocked(status);
+  if (!ring_hash_->update_in_progress_) {
+    ring_hash_->UpdateAggregatedConnectivityStateLocked(status);
+  } else if (new_state == GRPC_CHANNEL_TRANSIENT_FAILURE && !status.ok()) {
+    ring_hash_->last_failure_ = absl::UnavailableError(
+        absl::StrCat("no reachable endpoints; last error: ", status.message()));
+  }
 }
 
 //
@@ -697,7 +704,7 @@ absl::Status RingHash::UpdateLocked(UpdateArgs args) {
     // De-dup endpoints, taking weight into account.
     endpoints_.clear();
     std::map<EndpointAddressSet, OrphanablePtr<RingHashEndpoint>> endpoint_map;
-    std::vector<std::string> errors;
+    std::vector<RingHashEndpoint*> retained_endpoints;
     (*args.addresses)->ForEach([&](const EndpointAddresses& endpoint) {
       const EndpointAddressSet key(endpoint.addresses());
       auto& rh_endpoint = endpoint_map[key];
@@ -727,18 +734,28 @@ absl::Status RingHash::UpdateLocked(UpdateArgs args) {
       // If present in old map, retain it; otherwise, create a new one.
       auto it = endpoint_map_.find(key);
       if (it != endpoint_map_.end()) {
-        absl::Status status = it->second->UpdateLocked(index);
-        if (!status.ok()) {
-          errors.emplace_back(absl::StrCat("endpoint ", key.ToString(), ": ",
-                                           status.ToString()));
-        }
         rh_endpoint = std::move(it->second);
+        rh_endpoint->set_index(index);
+        retained_endpoints.push_back(rh_endpoint.get());
       } else {
         rh_endpoint =
             MakeOrphanable<RingHashEndpoint>(RefAsSubclass<RingHash>(), index);
       }
     });
     endpoint_map_ = std::move(endpoint_map);
+    update_in_progress_ = true;
+    std::vector<std::string> errors;
+    for (RingHashEndpoint* endpoint : retained_endpoints) {
+      absl::Status child_status = endpoint->UpdateLocked(endpoint->index());
+      if (!child_status.ok()) {
+        errors.emplace_back(absl::StrCat(
+            "endpoint ",
+            EndpointAddressSet(endpoints_[endpoint->index()].addresses())
+                .ToString(),
+            ": ", child_status.ToString()));
+      }
+    }
+    update_in_progress_ = false;
     if (!errors.empty()) {
       status = absl::UnavailableError(absl::StrCat(
           "errors from children: [", absl::StrJoin(errors, "; "), "]"));
@@ -808,18 +825,15 @@ absl::Status RingHash::LegacyUpdateLocked(UpdateArgs args) {
   ring_ = MakeRefCounted<Ring>(this, config);
   // Update endpoint map.
   std::map<EndpointAddressSet, OrphanablePtr<RingHashEndpoint>> endpoint_map;
-  std::vector<std::string> errors;
+  std::vector<RingHashEndpoint*> retained_endpoints;
   for (size_t i = 0; i < endpoints_.size(); ++i) {
     const EndpointAddresses& addresses = endpoints_[i];
     const EndpointAddressSet address_set(addresses.addresses());
     // If present in old map, retain it; otherwise, create a new one.
     auto it = endpoint_map_.find(address_set);
     if (it != endpoint_map_.end()) {
-      absl::Status status = it->second->UpdateLocked(i);
-      if (!status.ok()) {
-        errors.emplace_back(absl::StrCat("endpoint ", address_set.ToString(),
-                                         ": ", status.ToString()));
-      }
+      it->second->set_index(i);
+      retained_endpoints.push_back(it->second.get());
       endpoint_map.emplace(address_set, std::move(it->second));
     } else {
       endpoint_map.emplace(address_set, MakeOrphanable<RingHashEndpoint>(
@@ -827,6 +841,19 @@ absl::Status RingHash::LegacyUpdateLocked(UpdateArgs args) {
     }
   }
   endpoint_map_ = std::move(endpoint_map);
+  update_in_progress_ = true;
+  std::vector<std::string> errors;
+  for (RingHashEndpoint* endpoint : retained_endpoints) {
+    absl::Status status = endpoint->UpdateLocked(endpoint->index());
+    if (!status.ok()) {
+      errors.emplace_back(absl::StrCat(
+          "endpoint ",
+          EndpointAddressSet(endpoints_[endpoint->index()].addresses())
+              .ToString(),
+          ": ", status.ToString()));
+    }
+  }
+  update_in_progress_ = false;
   // Update resolution note.
   resolution_note_ = std::move(args.resolution_note);
   // If the address list is empty, report TRANSIENT_FAILURE.

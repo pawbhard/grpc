@@ -485,6 +485,89 @@ TEST_F(RingHashTest, FallbackDelayReason) {
                    {address0_attribute});
 }
 
+TEST_F(RingHashTest, ReEntrantChildStateUpdateDuringUpdateLocked) {
+  const std::array<absl::string_view, 2> kAddresses = {"ipv4:127.0.0.1:441",
+                                                       "ipv4:127.0.0.1:442"};
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate(kAddresses, MakeRingHashConfig()), lb_policy()),
+      absl::OkStatus());
+  auto picker = ExpectState(GRPC_CHANNEL_IDLE);
+  // Bring both endpoints to READY so both have active child policies.
+  auto* address0_attribute = MakeHashAttribute(kAddresses[0]);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
+  auto* subchannel0 = FindSubchannel(kAddresses[0]);
+  ASSERT_NE(subchannel0, nullptr);
+  EXPECT_TRUE(subchannel0->ConnectionRequested());
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  picker = ExpectState(GRPC_CHANNEL_CONNECTING);
+  subchannel0->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get(), {address0_attribute}),
+            kAddresses[0]);
+  auto* address1_attribute = MakeHashAttribute(kAddresses[1]);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
+  auto* subchannel1 = FindSubchannel(kAddresses[1]);
+  ASSERT_NE(subchannel1, nullptr);
+  EXPECT_TRUE(subchannel1->ConnectionRequested());
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get(), {address1_attribute}),
+            kAddresses[1]);
+  // Cause subchannel creation for kAddresses[1] to fail so that updating the
+  // second retained endpoint synchronously reports TRANSIENT_FAILURE while
+  // UpdateLocked() / LegacyUpdateLocked() is iterating retained endpoints.
+  subchannel1->set_fail_creation(true);
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate(kAddresses, MakeRingHashConfig()), lb_policy()),
+      absl::OkStatus());
+  ExpectReresolutionRequest();
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get(), {address0_attribute}),
+            kAddresses[0]);
+  // subchannel0's pick_first re-reports READY asynchronously on update.
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get(), {address0_attribute}),
+            kAddresses[0]);
+}
+
+TEST_F(RingHashTest, DuplicateRetainedEndpointIndexShift) {
+  constexpr absl::string_view kAddr0 = "ipv4:127.0.0.1:441";
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:442";
+  // Start with [kAddr0, kAddr1] so kAddr1 has index 1.
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({kAddr0, kAddr1}, MakeRingHashConfig()),
+                        lb_policy()),
+            absl::OkStatus());
+  auto picker = ExpectState(GRPC_CHANNEL_IDLE);
+  auto* address1_attribute = MakeHashAttribute(kAddr1);
+  ExpectPickQueued(picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
+  auto* subchannel1 = FindSubchannel(kAddr1);
+  ASSERT_NE(subchannel1, nullptr);
+  EXPECT_TRUE(subchannel1->ConnectionRequested());
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectState(GRPC_CHANNEL_CONNECTING);
+  subchannel1->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get(), {address1_attribute}), kAddr1);
+  // Update to [kAddr1, kAddr1] so kAddr1 shifts from index 1 to index 0 and
+  // appears again as a duplicate in the same update. Duplicate merging must
+  // use the updated index (0), not the stale index (1).
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({kAddr1, kAddr1}, MakeRingHashConfig()),
+                        lb_policy()),
+            absl::OkStatus());
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get(), {address1_attribute}), kAddr1);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get(), {address1_attribute}), kAddr1);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core
