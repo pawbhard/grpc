@@ -1745,6 +1745,111 @@ TEST_F(PickFirstHealthCheckingEnabledTest, UpdateWithReadyChannel) {
   EXPECT_EQ(subchannel->NumWatchers(), 2);
 }
 
+TEST_F(PickFirstHealthCheckingEnabledTest,
+       StickyTransientFailurePreservedOnDisjointUpdate) {
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:443";
+  constexpr absl::string_view kAddr2 = "ipv4:127.0.0.1:444";
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr1}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ", kAddr1,
+                                      " (subchannel 1 of 1)"));
+  // Raw transport becomes READY, but health watch reports TRANSIENT_FAILURE.
+  sc1->SetHealthState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                      absl::UnavailableError("unhealthy"));
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  auto picker = ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                            absl::UnavailableError("unhealthy"));
+  ExpectPickFail(picker.get(), [](const absl::Status& status) {
+    EXPECT_EQ(status, absl::UnavailableError("health watch: unhealthy"));
+  });
+  // Disjoint address update replacing kAddr1 with kAddr2 must NOT go IDLE or
+  // CONNECTING; it must stay in sticky TRANSIENT_FAILURE and immediately start
+  // connecting to kAddr2.
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr2}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* sc2 = FindSubchannel(kAddr2);
+  ASSERT_NE(sc2, nullptr);
+  EXPECT_TRUE(sc2->ConnectionRequested());
+  ExpectQueueEmpty();
+  sc2->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectQueueEmpty();
+  // Sticky TRANSIENT_FAILURE exits once kAddr2 becomes effectively READY.
+  sc2->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr2);
+}
+
+TEST_F(PickFirstHealthCheckingEnabledTest,
+       StickyTransientFailurePreservedOnHealthWatchConnecting) {
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:443";
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr1}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ", kAddr1,
+                                      " (subchannel 1 of 1)"));
+  sc1->SetHealthState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                      absl::UnavailableError("unhealthy"));
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  auto picker = ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                            absl::UnavailableError("unhealthy"));
+  ExpectPickFail(picker.get(), [](const absl::Status& status) {
+    EXPECT_EQ(status, absl::UnavailableError("health watch: unhealthy"));
+  });
+  // Health watch reporting CONNECTING (e.g. stream retry) must stay in sticky
+  // TRANSIENT_FAILURE.
+  sc1->SetHealthState(GRPC_CHANNEL_CONNECTING);
+  ExpectQueueEmpty();
+  // Health watch reporting READY exits sticky TRANSIENT_FAILURE.
+  sc1->SetHealthState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+}
+
+TEST_F(PickFirstHealthCheckingEnabledTest,
+       StickyTransientFailurePreservedOnSelectedSubchannelDisconnect) {
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:443";
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr1}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ", kAddr1,
+                                      " (subchannel 1 of 1)"));
+  sc1->SetHealthState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                      absl::UnavailableError("unhealthy"));
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  auto picker = ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                            absl::UnavailableError("unhealthy"));
+  ExpectPickFail(picker.get(), [](const absl::Status& status) {
+    EXPECT_EQ(status, absl::UnavailableError("health watch: unhealthy"));
+  });
+  // Raw transport disconnects to IDLE while effective state is
+  // TRANSIENT_FAILURE. Must stay in sticky TRANSIENT_FAILURE and reconnect
+  // immediately instead of going IDLE.
+  sc1->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  ExpectReresolutionRequest();
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  ExpectQueueEmpty();
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectQueueEmpty();
+  sc1->SetHealthState(GRPC_CHANNEL_READY);
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core

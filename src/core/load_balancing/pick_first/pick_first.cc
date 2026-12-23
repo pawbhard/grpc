@@ -664,7 +664,7 @@ void PickFirst::HealthWatcher::OnConnectivityStateChange(
       << " (" << status << ")";
   switch (new_state) {
     case GRPC_CHANNEL_READY:
-      policy_->channel_control_helper()->UpdateState(
+      policy_->UpdateState(
           GRPC_CHANNEL_READY, absl::OkStatus(),
           MakeRefCounted<Picker>(policy_->selected_->subchannel()->Ref()));
       break;
@@ -675,22 +675,23 @@ void PickFirst::HealthWatcher::OnConnectivityStateChange(
       // connectivity state watcher will handle it shortly.
       break;
     case GRPC_CHANNEL_CONNECTING:
-      policy_->channel_control_helper()->UpdateState(
-          new_state, absl::OkStatus(),
-          MakeRefCounted<QueuePicker>(
-              policy_->Ref(), kDelayTypeConnecting,
-              absl::StrCat("pick_first: waiting for health check on ",
-                           policy_->selected_->subchannel()->address())));
+      if (policy_->state_ != GRPC_CHANNEL_TRANSIENT_FAILURE) {
+        policy_->UpdateState(
+            new_state, absl::OkStatus(),
+            MakeRefCounted<QueuePicker>(
+                policy_->Ref(), kDelayTypeConnecting,
+                absl::StrCat("pick_first: waiting for health check on ",
+                             policy_->selected_->subchannel()->address())));
+      }
       break;
     case GRPC_CHANNEL_TRANSIENT_FAILURE: {
       std::string message = absl::StrCat("health watch: ", status.message());
       if (!resolution_note_.empty()) {
         absl::StrAppend(&message, " (", resolution_note_, ")");
       }
-      policy_->channel_control_helper()->UpdateState(
-          GRPC_CHANNEL_TRANSIENT_FAILURE, status,
-          MakeRefCounted<TransientFailurePicker>(
-              absl::UnavailableError(message)));
+      policy_->UpdateState(GRPC_CHANNEL_TRANSIENT_FAILURE, status,
+                           MakeRefCounted<TransientFailurePicker>(
+                               absl::UnavailableError(message)));
       break;
     }
     case GRPC_CHANNEL_SHUTDOWN:
@@ -816,19 +817,23 @@ void PickFirst::SubchannelList::SubchannelData::SubchannelState::
   // TODO(roth): We may want to request re-resolution in
   // ExitIdleLocked() instead, at least if we go IDLE below.
   pick_first_->channel_control_helper()->RequestReresolution();
-  // If the subchannel went to CONNECTING or TRANSIENT_FAILURE, we go
-  // back to CONNECTING and start a new Happy Eyeballs pass.
-  // Otherwise, go IDLE.
+  // If the subchannel went to CONNECTING or TRANSIENT_FAILURE (or if we
+  // are already in sticky TRANSIENT_FAILURE, e.g. from health checking),
+  // start a new Happy Eyeballs pass (reporting CONNECTING only when not
+  // already in TRANSIENT_FAILURE).  Otherwise, go IDLE.
   if (new_state == GRPC_CHANNEL_CONNECTING ||
-      new_state == GRPC_CHANNEL_TRANSIENT_FAILURE) {
-    std::string reason =
-        absl::StrCat("pick_first: connection to ", subchannel_->address(),
-                     " disconnected (", ConnectivityStateName(new_state), ", ",
-                     status.ToString(), "); attempting to reconnect");
-    pick_first_->UpdateState(
-        GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
-        MakeRefCounted<QueuePicker>(nullptr, kDelayTypeConnecting,
-                                    std::move(reason)));
+      new_state == GRPC_CHANNEL_TRANSIENT_FAILURE ||
+      pick_first_->state_ == GRPC_CHANNEL_TRANSIENT_FAILURE) {
+    if (pick_first_->state_ != GRPC_CHANNEL_TRANSIENT_FAILURE) {
+      std::string reason =
+          absl::StrCat("pick_first: connection to ", subchannel_->address(),
+                       " disconnected (", ConnectivityStateName(new_state),
+                       ", ", status.ToString(), "); attempting to reconnect");
+      pick_first_->UpdateState(
+          GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
+          MakeRefCounted<QueuePicker>(nullptr, kDelayTypeConnecting,
+                                      std::move(reason)));
+    }
     pick_first_->AttemptToConnectUsingLatestUpdateArgsLocked();
     // Unset the selected subchannel, so that when we see the initial
     // connectivity state notifications for the subchannels in the new
@@ -912,9 +917,12 @@ void PickFirst::SubchannelList::SubchannelData::OnConnectivityStateChange(
     // If we already have a selected subchannel and we got here, that
     // means that none of the subchannels on the new list are in READY
     // state, which means that the address we're currently connected to
-    // is not in the new list.  In that case, we drop the current
-    // connection and report IDLE.
-    if (p->selected_ != nullptr) {
+    // is not in the new list.  If our effective state is READY, we drop
+    // the current connection and report IDLE.  Otherwise (e.g., if
+    // health checking placed us in TRANSIENT_FAILURE or CONNECTING),
+    // drop the old selected subchannel and start connecting to the new
+    // list immediately so we do not exit sticky TRANSIENT_FAILURE.
+    if (p->selected_ != nullptr && p->state_ == GRPC_CHANNEL_READY) {
       GRPC_TRACE_LOG(pick_first, INFO)
           << "[PF " << p << "] subchannel list " << subchannel_list_
           << ": new update has no subchannels in state READY; dropping "
@@ -923,6 +931,7 @@ void PickFirst::SubchannelList::SubchannelData::OnConnectivityStateChange(
           "pick_first: resolver update removed connected address; waiting for "
           "exit-idle signal to reconnect");
     } else {
+      if (p->selected_ != nullptr) p->UnsetSelectedSubchannel();
       // Start trying to connect, starting with the first subchannel.
       subchannel_list_->StartConnectingNextSubchannel();
     }
