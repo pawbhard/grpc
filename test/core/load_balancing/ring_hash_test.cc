@@ -485,6 +485,59 @@ TEST_F(RingHashTest, FallbackDelayReason) {
                    {address0_attribute});
 }
 
+TEST_F(RingHashTest, StalePickerOnShrunkOrphanedEndpointDoesNotCrash) {
+  constexpr absl::string_view kAddr0 = "ipv4:127.0.0.1:441";
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:442";
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({kAddr0, kAddr1}, MakeRingHashConfig()),
+                        lb_policy()),
+            absl::OkStatus());
+  auto stale_picker = ExpectState(GRPC_CHANNEL_IDLE);
+  ASSERT_NE(stale_picker, nullptr);
+  // Shrink the endpoint list to {kAddr0}, orphaning the IDLE endpoint for
+  // kAddr1 (whose index_ was 1).
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr0}, MakeRingHashConfig()), lb_policy()),
+      absl::OkStatus());
+  ExpectState(GRPC_CHANNEL_IDLE);
+  // Picking kAddr1 on the stale picker enqueues RequestConnectionLocked() on
+  // the orphaned RingHashEndpoint. Must be a no-op (not OOB on endpoints_[1]).
+  auto* address1_attribute = MakeHashAttribute(kAddr1);
+  ExpectPickQueued(stale_picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address1_attribute});
+  DrainPendingWork();
+  EXPECT_EQ(FindSubchannel(kAddr1), nullptr);
+  ExpectQueueEmpty();
+}
+
+TEST_F(RingHashTest,
+       StalePickerOnReplacedOrphanedEndpointDoesNotCreateZombieChild) {
+  constexpr absl::string_view kAddr0 = "ipv4:127.0.0.1:441";
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:442";
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr0}, MakeRingHashConfig()), lb_policy()),
+      absl::OkStatus());
+  auto stale_picker = ExpectState(GRPC_CHANNEL_IDLE);
+  ASSERT_NE(stale_picker, nullptr);
+  // Replace kAddr0 with kAddr1. kAddr0 is orphaned with index_ == 0, which is
+  // still in bounds of endpoints_ ({kAddr1}).
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr1}, MakeRingHashConfig()), lb_policy()),
+      absl::OkStatus());
+  ExpectState(GRPC_CHANNEL_IDLE);
+  // Picking kAddr0 on the stale picker must be a no-op and must NOT create a
+  // zombie child policy (which would connect to endpoints_[0] == kAddr1 and
+  // form a ref cycle).
+  auto* address0_attribute = MakeHashAttribute(kAddr0);
+  ExpectPickQueued(stale_picker.get(), "ring_hash: primary endpoint connecting",
+                   LoadBalancingPolicy::kDelayTypeConnecting,
+                   {address0_attribute});
+  DrainPendingWork();
+  EXPECT_EQ(FindSubchannel(kAddr0), nullptr);
+  EXPECT_EQ(FindSubchannel(kAddr1), nullptr);
+  ExpectQueueEmpty();
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core
