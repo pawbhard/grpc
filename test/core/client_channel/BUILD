@@ -76,10 +76,12 @@ grpc_fuzz_test(
         "absl/strings",
     ],
     deps = [
+        "//:call_combiner",
         "//:config",
         "//:grpc",
         "//:grpc_client_channel",
         "//:parse_address",
+        "//src/core:time",
         "//test/core/call/yodel:yodel_test",
     ],
 )

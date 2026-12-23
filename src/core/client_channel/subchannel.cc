@@ -1585,7 +1585,8 @@ Subchannel::ChooseConnectionLocked() {
   // If we didn't find a connection for the RPC, we'll queue it.
   // Trigger a new connection attempt if we need to scale up the number
   // of connections.
-  if (connections_.size() < watcher_list_.GetMaxConnectionsPerSubchannel() &&
+  if (!created_from_endpoint_ &&
+      connections_.size() < watcher_list_.GetMaxConnectionsPerSubchannel() &&
       !connection_attempt_in_flight_ && !retry_timer_handle_.has_value()) {
     GRPC_TRACE_LOG(subchannel, INFO)
         << "subchannel " << this << " " << key_.ToString()
@@ -1634,7 +1635,8 @@ void Subchannel::MaybeFailAllQueuedRpcsLocked() {
       args_.GetInt(GRPC_ARG_MAX_CONCURRENT_STREAMS_REJECT_ON_CLIENT)
           .value_or(false);
   if (fail_instead_of_queuing &&
-      connections_.size() == watcher_list_.GetMaxConnectionsPerSubchannel()) {
+      (created_from_endpoint_ ||
+       connections_.size() == watcher_list_.GetMaxConnectionsPerSubchannel())) {
     FailAllQueuedRpcsLocked(
         absl::ResourceExhaustedError("subchannel at max number of connections, "
                                      "but no quota to send RPC"));

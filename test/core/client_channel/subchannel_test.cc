@@ -17,6 +17,8 @@
 #include <grpc/grpc.h>
 
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -24,6 +26,8 @@
 #include "src/core/client_channel/local_subchannel_pool.h"
 #include "src/core/config/core_configuration.h"
 #include "src/core/lib/address_utils/parse_address.h"
+#include "src/core/lib/iomgr/call_combiner.h"
+#include "src/core/util/time.h"
 #include "test/core/call/yodel/yodel_test.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
@@ -45,6 +49,7 @@ class SubchannelTest : public YodelTest {
 
   // Creates a subchannel without starting a connection attempt.
   RefCountedPtr<Subchannel> CreateSubchannel(const ChannelArgs& args) {
+    ExecCtx exec_ctx;
     grpc_resolved_address addr;
     CHECK(grpc_parse_uri(URI::Parse(kTestAddress).value(), &addr));
     return Subchannel::Create(MakeOrphanable<TestConnector>(this), addr,
@@ -57,8 +62,9 @@ class SubchannelTest : public YodelTest {
 
   // Requests a connection and ticks until the subchannel reports READY.
   RefCountedPtr<Subchannel> ConnectSubchannel(
-      RefCountedPtr<Subchannel> subchannel) {
-    auto watcher = MakeRefCounted<Watcher>();
+      RefCountedPtr<Subchannel> subchannel,
+      uint32_t max_connections_per_subchannel = 1) {
+    auto watcher = MakeRefCounted<Watcher>(max_connections_per_subchannel);
     {
       ExecCtx exec_ctx;
       subchannel->WatchConnectivityState(watcher);
@@ -93,6 +99,12 @@ class SubchannelTest : public YodelTest {
     return last_connect_keepalive_time_ms_;
   }
 
+  int connect_count() const { return connect_count_; }
+
+  void set_max_concurrent_streams(uint32_t max_concurrent_streams) {
+    max_concurrent_streams_ = max_concurrent_streams;
+  }
+
   CallHandler TickUntilCallStarted() {
     return TickUntil<CallHandler>([this]() -> Poll<CallHandler> {
       auto handler = PopHandler();
@@ -104,6 +116,9 @@ class SubchannelTest : public YodelTest {
  private:
   class Watcher final : public Subchannel::ConnectivityStateWatcherInterface {
    public:
+    explicit Watcher(uint32_t max_connections_per_subchannel = 1)
+        : max_connections_per_subchannel_(max_connections_per_subchannel) {}
+
     void OnConnectivityStateChange(grpc_connectivity_state state,
                                    const absl::Status&) override {
       state_ = state;
@@ -111,13 +126,16 @@ class SubchannelTest : public YodelTest {
 
     void OnKeepaliveUpdate(Duration) override {}
 
-    uint32_t max_connections_per_subchannel() const override { return 1; }
+    uint32_t max_connections_per_subchannel() const override {
+      return max_connections_per_subchannel_;
+    }
 
     grpc_pollset_set* interested_parties() override { return nullptr; }
 
     grpc_connectivity_state state() const { return state_; }
 
    private:
+    const uint32_t max_connections_per_subchannel_;
     grpc_connectivity_state state_ = GRPC_CHANNEL_IDLE;
   };
 
@@ -173,11 +191,12 @@ class SubchannelTest : public YodelTest {
 
     void Connect(const Args& args, Result* result,
                  grpc_closure* notify) override {
+      ++test_->connect_count_;
       test_->last_connect_keepalive_time_ms_ =
           args.channel_args.GetInt(GRPC_ARG_KEEPALIVE_TIME_MS);
       result->channel_args = args.channel_args;
       result->transport = MakeOrphanable<TestTransport>(test_).release();
-      result->max_concurrent_streams = std::numeric_limits<uint32_t>::max();
+      result->max_concurrent_streams = test_->max_concurrent_streams_;
       ExecCtx::Run(DEBUG_LOCATION, notify, absl::OkStatus());
     }
 
@@ -207,6 +226,8 @@ class SubchannelTest : public YodelTest {
 
   std::queue<CallHandler> handlers_;
   std::optional<int> last_connect_keepalive_time_ms_;
+  int connect_count_ = 0;
+  uint32_t max_concurrent_streams_ = std::numeric_limits<uint32_t>::max();
 };
 
 #define SUBCHANNEL_CHANNEL_TEST(name) YODEL_TEST(SubchannelTest, name)
@@ -249,6 +270,65 @@ SUBCHANNEL_CHANNEL_TEST(ArgsUnchangedByKeepaliveThrottling) {
   const ChannelArgs args_before = subchannel->args();
   subchannel->ThrottleKeepaliveTime(Duration::Seconds(100));
   EXPECT_EQ(subchannel->args(), args_before);
+}
+
+SUBCHANNEL_CHANNEL_TEST(EndpointSubchannelDoesNotScaleUpConnections) {
+  set_max_concurrent_streams(0);
+  auto subchannel =
+      CreateSubchannel(ChannelArgs().Set(GRPC_ARG_SUBCHANNEL_ENDPOINT, 1));
+  ConnectSubchannel(subchannel, /*max_connections_per_subchannel=*/2);
+  EXPECT_EQ(connect_count(), 1);
+  // Exhausted MAX_CONCURRENT_STREAMS must queue the call rather than scaling
+  // up with a second Connect() on an endpoint-created subchannel.
+  auto arena = SimpleArenaAllocator()->MakeArena();
+  CallCombiner call_combiner;
+  grpc_error_handle error;
+  RefCountedPtr<Subchannel::Call> call;
+  {
+    ExecCtx exec_ctx;
+    call = subchannel->CreateCall(
+        {nullptr, 0, Timestamp::InfFuture(), arena.get(), &call_combiner},
+        &error);
+  }
+  EXPECT_TRUE(error.ok()) << error;
+  ASSERT_NE(call, nullptr);
+  WaitForAllPendingWork();
+  EXPECT_EQ(connect_count(), 1);
+  {
+    ExecCtx exec_ctx;
+    call_combiner.Cancel(absl::CancelledError("test cleanup"));
+    call.reset();
+  }
+  WaitForAllPendingWork();
+}
+
+SUBCHANNEL_CHANNEL_TEST(NonEndpointSubchannelScalesUpConnections) {
+  set_max_concurrent_streams(0);
+  auto subchannel = CreateSubchannel(ChannelArgs());
+  ConnectSubchannel(subchannel, /*max_connections_per_subchannel=*/2);
+  EXPECT_EQ(connect_count(), 1);
+  // Exhausted MAX_CONCURRENT_STREAMS scales up to a second connection when the
+  // subchannel was not created from an endpoint.
+  auto arena = SimpleArenaAllocator()->MakeArena();
+  CallCombiner call_combiner;
+  grpc_error_handle error;
+  RefCountedPtr<Subchannel::Call> call;
+  {
+    ExecCtx exec_ctx;
+    call = subchannel->CreateCall(
+        {nullptr, 0, Timestamp::InfFuture(), arena.get(), &call_combiner},
+        &error);
+  }
+  EXPECT_TRUE(error.ok()) << error;
+  ASSERT_NE(call, nullptr);
+  WaitForAllPendingWork();
+  EXPECT_EQ(connect_count(), 2);
+  {
+    ExecCtx exec_ctx;
+    call_combiner.Cancel(absl::CancelledError("test cleanup"));
+    call.reset();
+  }
+  WaitForAllPendingWork();
 }
 
 }  // namespace grpc_core
