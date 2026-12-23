@@ -156,6 +156,9 @@ class LoadBalancingPolicyTest : public ::testing::Test {
         if (orca_watcher_ != nullptr) {
           state_->orca_watchers_.erase(orca_watcher_.get());
         }
+        if (health_watcher_wrapper_ != nullptr) {
+          state_->health_state_tracker_.RemoveWatcher(health_watcher_wrapper_);
+        }
         for (const auto& p : watcher_map_) {
           state_->state_tracker_.RemoveWatcher(p.second);
         }
@@ -245,8 +248,6 @@ class LoadBalancingPolicyTest : public ::testing::Test {
           orca_watcher_.reset(static_cast<OrcaWatcher*>(watcher.release()));
           state_->orca_watchers_.insert(orca_watcher_.get());
         } else if (w->type() == HealthProducer::Type()) {
-          // TODO(roth): Support health checking in test framework.
-          // For now, we just hard-code this to the raw connectivity state.
           GRPC_CHECK(health_watcher_ == nullptr);
           GRPC_CHECK_EQ(health_watcher_wrapper_, nullptr);
           health_watcher_.reset(static_cast<HealthWatcher*>(watcher.release()));
@@ -255,8 +256,8 @@ class LoadBalancingPolicyTest : public ::testing::Test {
           auto watcher_wrapper = MakeOrphanable<WatcherWrapper>(
               state_, std::move(connectivity_watcher));
           health_watcher_wrapper_ = watcher_wrapper.get();
-          state_->state_tracker_.AddWatcher(GRPC_CHANNEL_SHUTDOWN,
-                                            std::move(watcher_wrapper));
+          state_->health_state_tracker_.AddWatcher(GRPC_CHANNEL_SHUTDOWN,
+                                                   std::move(watcher_wrapper));
           LOG(INFO) << "AddDataWatcher(): added HealthWatch="
                     << health_watcher_.get()
                     << " connectivity_watcher=" << connectivity_watcher_ptr
@@ -277,7 +278,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
           LOG(INFO) << "CancelDataWatcher(): cancelling HealthWatch="
                     << health_watcher_.get()
                     << " watcher_wrapper=" << health_watcher_wrapper_;
-          state_->state_tracker_.RemoveWatcher(health_watcher_wrapper_);
+          state_->health_state_tracker_.RemoveWatcher(health_watcher_wrapper_);
           health_watcher_wrapper_ = nullptr;
           health_watcher_.reset();
         }
@@ -298,7 +299,8 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     SubchannelState(absl::string_view address, LoadBalancingPolicyTest* test)
         : address_(address),
           test_(test),
-          state_tracker_("LoadBalancingPolicyTest") {}
+          state_tracker_("LoadBalancingPolicyTest"),
+          health_state_tracker_("LoadBalancingPolicyTestHealth") {}
 
     const std::string& address() const { return address_; }
 
@@ -365,6 +367,19 @@ class LoadBalancingPolicyTest : public ::testing::Test {
       }
       LOG(INFO) << "Setting state on tracker";
       state_tracker_.SetState(state, status, "set from test");
+      if (!health_state_overridden_) {
+        health_state_tracker_.SetState(state, status, "set from test");
+      }
+    }
+
+    // Sets the health watch state independently of raw connectivity state.
+    void SetHealthState(grpc_connectivity_state state,
+                        const absl::Status& status = absl::OkStatus()) {
+      LOG(INFO) << "Setting health state of " << address_ << " to "
+                << ConnectivityStateName(state) << " (" << status << ")";
+      ExecCtx exec_ctx;
+      health_state_overridden_ = true;
+      health_state_tracker_.SetState(state, status, "health set from test");
     }
 
     // Indicates if any of the associated SubchannelInterface objects
@@ -404,7 +419,7 @@ class LoadBalancingPolicyTest : public ::testing::Test {
 
     size_t NumWatchers() const {
       test_->DrainPendingWork();
-      return state_tracker_.NumWatchers();
+      return state_tracker_.NumWatchers() + health_state_tracker_.NumWatchers();
     }
 
     std::shared_ptr<WorkSerializer> work_serializer() const {
@@ -417,6 +432,8 @@ class LoadBalancingPolicyTest : public ::testing::Test {
     const std::string address_;
     LoadBalancingPolicyTest* const test_;
     ConnectivityStateTracker state_tracker_;
+    ConnectivityStateTracker health_state_tracker_;
+    bool health_state_overridden_ = false;
 
     bool requested_connection_ = false;
 

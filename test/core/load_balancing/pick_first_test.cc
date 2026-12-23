@@ -1745,6 +1745,94 @@ TEST_F(PickFirstHealthCheckingEnabledTest, UpdateWithReadyChannel) {
   EXPECT_EQ(subchannel->NumWatchers(), 2);
 }
 
+TEST_F(PickFirstHealthCheckingEnabledTest,
+       ExitIdleOntoSharedReadySubchannelProcessesSubsequentUpdate) {
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:443";
+  constexpr absl::string_view kAddr2 = "ipv4:127.0.0.1:444";
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr1}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ", kAddr1,
+                                      " (subchannel 1 of 1)"));
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  auto picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+  // Disconnect sc1 so pick_first enters IDLE.
+  sc1->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  ExpectReresolutionRequest();
+  auto idle_picker = ExpectState(GRPC_CHANNEL_IDLE);
+  ASSERT_NE(idle_picker, nullptr);
+  // While pick_first is IDLE, another channel reconnects shared sc1 to READY.
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  // Exit idle; pick_first selects already-READY sc1 and reports READY via
+  // HealthWatcher.
+  ExpectPickQueued(idle_picker.get(),
+                   "pick_first: connection closed; waiting for exit-idle "
+                   "signal to reconnect");
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+  // A subsequent resolver update replacing kAddr1 with kAddr2 must NOT be
+  // dropped by IsIdle(); pick_first must create sc2 and transition away from
+  // removed kAddr1.
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr2}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* sc2 = FindSubchannel(kAddr2);
+  ASSERT_NE(sc2, nullptr);
+  ExpectStateAndQueuingPicker(
+      GRPC_CHANNEL_IDLE,
+      "pick_first: resolver update removed connected address; waiting for "
+      "exit-idle signal to reconnect");
+}
+
+TEST_F(PickFirstHealthCheckingEnabledTest,
+       HealthWatchConnectingPickerDoesNotTriggerExitIdle) {
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:443";
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr1}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ", kAddr1,
+                                      " (subchannel 1 of 1)"));
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  auto picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+  // Transition pick_first to IDLE.
+  sc1->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  ExpectReresolutionRequest();
+  auto idle_picker = ExpectState(GRPC_CHANNEL_IDLE);
+  ASSERT_NE(idle_picker, nullptr);
+  // Shared sc1 is raw READY, but its health watch is still CONNECTING.
+  sc1->SetHealthState(GRPC_CHANNEL_CONNECTING);
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  // Exit idle: pick_first selects sc1 and HealthWatcher reports CONNECTING.
+  ExpectPickQueued(idle_picker.get(),
+                   "pick_first: connection closed; waiting for exit-idle "
+                   "signal to reconnect");
+  auto connecting_picker = ExpectState(GRPC_CHANNEL_CONNECTING);
+  ASSERT_NE(connecting_picker, nullptr);
+  // A queued pick while waiting for health check must NOT trigger
+  // ExitIdleLocked() or tear down / restart the health watch.
+  ExpectPickQueued(
+      connecting_picker.get(),
+      absl::StrCat("pick_first: waiting for health check on ", kAddr1));
+  DrainPendingWork();
+  ExpectQueueEmpty();
+  // Health watch reporting READY completes cleanly.
+  sc1->SetHealthState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core

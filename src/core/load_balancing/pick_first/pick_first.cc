@@ -379,9 +379,10 @@ class PickFirst final : public LoadBalancingPolicy {
   // When ExitIdleLocked() is called, we create a subchannel_list_ and start
   // trying to connect, but we don't actually change state_ until the first
   // subchannel reports CONNECTING.  So in order to know if we're really
-  // idle, we need to check both state_ and subchannel_list_.
+  // idle, we need to check state_, subchannel_list_, and selected_.
   bool IsIdle() const {
-    return state_ == GRPC_CHANNEL_IDLE && subchannel_list_ == nullptr;
+    return state_ == GRPC_CHANNEL_IDLE && subchannel_list_ == nullptr &&
+           selected_ == nullptr;
   }
 
   // Whether we should enable health watching.
@@ -664,7 +665,7 @@ void PickFirst::HealthWatcher::OnConnectivityStateChange(
       << " (" << status << ")";
   switch (new_state) {
     case GRPC_CHANNEL_READY:
-      policy_->channel_control_helper()->UpdateState(
+      policy_->UpdateState(
           GRPC_CHANNEL_READY, absl::OkStatus(),
           MakeRefCounted<Picker>(policy_->selected_->subchannel()->Ref()));
       break;
@@ -675,10 +676,10 @@ void PickFirst::HealthWatcher::OnConnectivityStateChange(
       // connectivity state watcher will handle it shortly.
       break;
     case GRPC_CHANNEL_CONNECTING:
-      policy_->channel_control_helper()->UpdateState(
+      policy_->UpdateState(
           new_state, absl::OkStatus(),
           MakeRefCounted<QueuePicker>(
-              policy_->Ref(), kDelayTypeConnecting,
+              nullptr, kDelayTypeConnecting,
               absl::StrCat("pick_first: waiting for health check on ",
                            policy_->selected_->subchannel()->address())));
       break;
@@ -687,10 +688,9 @@ void PickFirst::HealthWatcher::OnConnectivityStateChange(
       if (!resolution_note_.empty()) {
         absl::StrAppend(&message, " (", resolution_note_, ")");
       }
-      policy_->channel_control_helper()->UpdateState(
-          GRPC_CHANNEL_TRANSIENT_FAILURE, status,
-          MakeRefCounted<TransientFailurePicker>(
-              absl::UnavailableError(message)));
+      policy_->UpdateState(GRPC_CHANNEL_TRANSIENT_FAILURE, status,
+                           MakeRefCounted<TransientFailurePicker>(
+                               absl::UnavailableError(message)));
       break;
     }
     case GRPC_CHANNEL_SHUTDOWN:
