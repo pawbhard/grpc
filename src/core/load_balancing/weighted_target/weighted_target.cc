@@ -610,24 +610,28 @@ void WeightedTargetLb::WeightedChild::ResetBackoffLocked() {
 void WeightedTargetLb::WeightedChild::OnConnectivityStateUpdateLocked(
     grpc_connectivity_state state, const absl::Status& status,
     RefCountedPtr<SubchannelPicker> picker) {
-  // Cache the picker in the WeightedChild.
-  picker_ = std::move(picker);
   GRPC_TRACE_LOG(weighted_target_lb, INFO)
       << "[weighted_target_lb " << weighted_target_policy_.get()
       << "] WeightedChild " << this << " " << name_
       << ": connectivity state update: state=" << ConnectivityStateName(state)
-      << " (" << status << ") picker=" << picker_.get();
-  // If the child reports IDLE, immediately tell it to exit idle.
-  if (state == GRPC_CHANNEL_IDLE) child_policy_->ExitIdleLocked();
+      << " (" << status << ") picker=" << picker.get();
   // Decide what state to report for aggregation purposes.
   // If the last recorded state was TRANSIENT_FAILURE and the new state
-  // is something other than READY, don't change the state.
-  if (connectivity_state_ != GRPC_CHANNEL_TRANSIENT_FAILURE ||
-      state == GRPC_CHANNEL_READY) {
+  // is neither READY nor TRANSIENT_FAILURE, ignore the state and picker
+  // update so we stay in TRANSIENT_FAILURE with the failing picker.
+  const bool update_state =
+      connectivity_state_ != GRPC_CHANNEL_TRANSIENT_FAILURE ||
+      state == GRPC_CHANNEL_READY || state == GRPC_CHANNEL_TRANSIENT_FAILURE;
+  if (update_state) {
+    picker_ = std::move(picker);
     connectivity_state_ = state;
   }
+  // If the child reports IDLE, immediately tell it to exit idle.
+  if (state == GRPC_CHANNEL_IDLE) child_policy_->ExitIdleLocked();
   // Update the LB policy's state if this child is not deactivated.
-  if (weight_ != 0) weighted_target_policy_->UpdateStateLocked();
+  if (update_state && weight_ != 0) {
+    weighted_target_policy_->UpdateStateLocked();
+  }
 }
 
 void WeightedTargetLb::WeightedChild::DeactivateLocked() {

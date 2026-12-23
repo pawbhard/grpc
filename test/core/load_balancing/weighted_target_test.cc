@@ -45,13 +45,15 @@ class WeightedTargetTest : public LoadBalancingPolicyTest {
       : LoadBalancingPolicyTest("weighted_target_experimental") {}
 
   static RefCountedPtr<LoadBalancingPolicy::Config> MakeWeightedTargetConfig(
-      const std::map<std::string, uint32_t>& targets) {
+      const std::map<std::string, uint32_t>& targets,
+      absl::string_view child_policy = "pick_first") {
     Json::Object targets_json;
     for (const auto& [name, weight] : targets) {
       targets_json[name] = Json::FromObject({
           {"weight", Json::FromNumber(weight)},
-          {"childPolicy", Json::FromArray({Json::FromObject(
-                              {{"pick_first", Json::FromObject({})}})})},
+          {"childPolicy",
+           Json::FromArray({Json::FromObject(
+               {{std::string(child_policy), Json::FromObject({})}})})},
       });
     }
     return MakeConfig(Json::FromArray({Json::FromObject(
@@ -119,6 +121,138 @@ TEST_F(WeightedTargetTest, ConnectingDelayReason) {
   ExpectConnectingUpdate(
       "weighted_target: connecting to targets (num_targets=2 num_connecting=1 "
       "num_idle=0 num_transient_failure=1)");
+}
+
+TEST_F(WeightedTargetTest, StickyTransientFailurePreservesFailingPicker) {
+  constexpr absl::string_view kAddr0 = "ipv4:127.0.0.1:441";
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:442";
+  // Start with a round_robin child on target0 and drive it to
+  // TRANSIENT_FAILURE.
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({MakeTargetEndpoint(kAddr0, "target0")},
+                                    MakeWeightedTargetConfig({{"target0", 1}},
+                                                             "round_robin")),
+                        lb_policy()),
+            absl::OkStatus());
+  auto* sc0 = FindSubchannel(kAddr0);
+  ASSERT_NE(sc0, nullptr);
+  EXPECT_TRUE(sc0->ConnectionRequested());
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=1 num_connecting=1 "
+      "num_idle=0 num_transient_failure=0)");
+  sc0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=1 num_connecting=1 "
+      "num_idle=0 num_transient_failure=0)");
+  sc0->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                            absl::UnavailableError("sc0 failed"));
+  ExpectReresolutionRequest();
+  auto picker = ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE);
+  ExpectPickFail(picker.get(), [](const absl::Status& status) {
+    EXPECT_EQ(status, absl::UnavailableError(
+                          "connections to all backends failing; last error: "
+                          "UNAVAILABLE: sc0 failed"));
+  });
+  // Replace kAddr0 with kAddr1. round_robin reports CONNECTING with a
+  // QueuePicker, which must not overwrite the child's failing picker while
+  // sticky TRANSIENT_FAILURE is active.
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({MakeTargetEndpoint(kAddr1, "target0")},
+                                    MakeWeightedTargetConfig({{"target0", 1}},
+                                                             "round_robin")),
+                        lb_policy()),
+            absl::OkStatus());
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  picker = ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE);
+  ExpectPickFail(picker.get(), [](const absl::Status& status) {
+    EXPECT_EQ(status, absl::UnavailableError(
+                          "connections to all backends failing; last error: "
+                          "UNAVAILABLE: sc0 failed"));
+  });
+  // A repeated CONNECTING update from the child must also be ignored.
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectQueueEmpty();
+  // A fresh TRANSIENT_FAILURE update must replace the stored failing picker.
+  sc1->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                            absl::UnavailableError("sc1 failed"));
+  ExpectReresolutionRequest();
+  picker = ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE);
+  ExpectPickFail(picker.get(), [](const absl::Status& status) {
+    EXPECT_EQ(status, absl::UnavailableError(
+                          "connections to all backends failing; last error: "
+                          "UNAVAILABLE: sc1 failed"));
+  });
+  // Subsequent READY exits sticky TRANSIENT_FAILURE.
+  sc1->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectQueueEmpty();
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+}
+
+TEST_F(WeightedTargetTest, StickyTransientFailureIgnoresIdlePicker) {
+  constexpr absl::string_view kAddr0 = "ipv4:127.0.0.1:441";
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:442";
+  // Drive target0 (pick_first) into TRANSIENT_FAILURE.
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({MakeTargetEndpoint(kAddr0, "target0")},
+                                    MakeWeightedTargetConfig({{"target0", 1}})),
+                        lb_policy()),
+            absl::OkStatus());
+  auto* sc0 = FindSubchannel(kAddr0);
+  ASSERT_NE(sc0, nullptr);
+  EXPECT_TRUE(sc0->ConnectionRequested());
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=1 num_connecting=1 "
+      "num_idle=0 num_transient_failure=0)");
+  sc0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=1 num_connecting=1 "
+      "num_idle=0 num_transient_failure=0)");
+  sc0->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                            absl::UnavailableError("sc0 failed"));
+  ExpectReresolutionRequest();
+  auto picker = ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE);
+  ExpectPickFail(picker.get(), [](const absl::Status& status) {
+    EXPECT_EQ(status, absl::UnavailableError(
+                          "failed to connect to all addresses; last error: "
+                          "UNAVAILABLE: sc0 failed"));
+  });
+  // Swap target0's childPolicy to ring_hash_experimental, which immediately
+  // reports IDLE with a queuing picker. WeightedChild must keep
+  // TRANSIENT_FAILURE and its failing picker.
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({MakeTargetEndpoint(kAddr1, "target0")},
+                              MakeWeightedTargetConfig(
+                                  {{"target0", 1}}, "ring_hash_experimental")),
+                  lb_policy()),
+      absl::OkStatus());
+  picker = ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE);
+  ExpectPickFail(picker.get(), [](const absl::Status& status) {
+    EXPECT_EQ(status, absl::UnavailableError(
+                          "failed to connect to all addresses; last error: "
+                          "UNAVAILABLE: sc0 failed"));
+  });
+  // Swap back to pick_first and transition to READY to verify sticky
+  // TRANSIENT_FAILURE exits cleanly on READY.
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({MakeTargetEndpoint(kAddr1, "target0")},
+                                    MakeWeightedTargetConfig({{"target0", 1}})),
+                        lb_policy()),
+            absl::OkStatus());
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  picker = ExpectState(GRPC_CHANNEL_TRANSIENT_FAILURE);
+  ExpectPickFail(picker.get(), [](const absl::Status& status) {
+    EXPECT_EQ(status, absl::UnavailableError(
+                          "failed to connect to all addresses; last error: "
+                          "UNAVAILABLE: sc0 failed"));
+  });
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectQueueEmpty();
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
 }
 
 }  // namespace
