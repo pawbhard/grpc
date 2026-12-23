@@ -311,12 +311,15 @@ void PriorityLb::ShutdownLocked() {
 }
 
 void PriorityLb::ExitIdleLocked() {
-  if (current_priority_ != UINT32_MAX) {
+  if (current_priority_ != UINT32_MAX &&
+      current_priority_ < config_->priorities().size()) {
     const std::string& child_name = config_->priorities()[current_priority_];
+    auto it = children_.find(child_name);
+    if (it == children_.end()) return;
     GRPC_TRACE_LOG(priority_lb, INFO)
         << "[priority_lb " << this << "] exiting IDLE for current priority "
         << current_priority_ << " child " << child_name;
-    children_[child_name]->ExitIdleLocked();
+    it->second->ExitIdleLocked();
   }
 }
 
@@ -378,6 +381,7 @@ void PriorityLb::DeleteChild(ChildPriority* child) {
 }
 
 void PriorityLb::ChoosePriorityLocked() {
+  current_priority_ = UINT32_MAX;
   // If priority list is empty, report TF.
   if (config_->priorities().empty()) {
     absl::Status status =
@@ -389,7 +393,6 @@ void PriorityLb::ChoosePriorityLocked() {
   }
   // Iterate through priorities, searching for one in READY or IDLE,
   // creating new children as needed.
-  current_priority_ = UINT32_MAX;
   for (uint32_t priority = 0; priority < config_->priorities().size();
        ++priority) {
     // If the child for the priority does not exist yet, create it.
