@@ -291,15 +291,18 @@ void RoundRobin::RoundRobinEndpointList::RoundRobinEndpoint::OnStateUpdate(
       << (old_state.has_value() ? ConnectivityStateName(*old_state) : "N/A")
       << " new_state=" << ConnectivityStateName(new_state) << " (" << status
       << ")";
+  // If state changed, update state counters.
+  if (!old_state.has_value() || *old_state != new_state) {
+    rr_endpoint_list->UpdateStateCountersLocked(old_state, new_state);
+  }
   if (new_state == GRPC_CHANNEL_IDLE) {
     GRPC_TRACE_LOG(round_robin, INFO)
         << "[RR " << round_robin << "] child " << this
         << " reported IDLE; requesting connection";
     ExitIdleLocked();
-  }
-  // If state changed, update state counters.
-  if (!old_state.has_value() || *old_state != new_state) {
-    rr_endpoint_list->UpdateStateCountersLocked(old_state, new_state);
+    // If ExitIdleLocked() synchronously triggered a new state update,
+    // that re-entrant call already updated the aggregated policy state.
+    if (connectivity_state() != GRPC_CHANNEL_IDLE) return;
   }
   // Update the policy state.
   rr_endpoint_list->MaybeUpdateRoundRobinConnectivityStateLocked(status);

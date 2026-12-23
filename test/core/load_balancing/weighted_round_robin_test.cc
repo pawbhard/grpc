@@ -1423,6 +1423,32 @@ TEST_F(WeightedRoundRobinTest, ConnectingDelayReason) {
       "num_ready=0 num_connecting=1 num_transient_failure=1)");
 }
 
+TEST_F(WeightedRoundRobinTest, ReEntrantExitIdleSubchannelCreationFailure) {
+  constexpr absl::string_view kAddress = "ipv4:127.0.0.1:441";
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({kAddress}, ConfigBuilder().Build()),
+                        lb_policy()),
+            absl::OkStatus());
+  auto* subchannel = FindSubchannel(kAddress);
+  ASSERT_NE(subchannel, nullptr);
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_round_robin: connecting to endpoints (num_children=1 "
+      "num_ready=0 num_connecting=1 num_transient_failure=0)");
+  subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+  auto picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddress);
+  // Make CreateSubchannel() return nullptr so that PickFirst::ExitIdleLocked()
+  // synchronously reports TRANSIENT_FAILURE inside OnStateUpdate(READY, IDLE).
+  subchannel->set_fail_creation(true);
+  subchannel->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  ExpectReresolutionRequest();
+  ExpectReresolutionRequest();
+  ExpectTransientFailureUpdate(
+      absl::UnavailableError("connections to all backends failing; last error: "
+                             "UNAVAILABLE: empty address list"));
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core

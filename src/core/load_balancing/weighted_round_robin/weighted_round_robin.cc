@@ -916,12 +916,7 @@ void WeightedRoundRobin::WrrEndpointList::WrrEndpoint::OnStateUpdate(
       << (old_state.has_value() ? ConnectivityStateName(*old_state) : "N/A")
       << " new_state=" << ConnectivityStateName(new_state) << " (" << status
       << ")";
-  if (new_state == GRPC_CHANNEL_IDLE) {
-    GRPC_TRACE_LOG(weighted_round_robin_lb, INFO)
-        << "[WRR " << wrr << "] child " << this
-        << " reported IDLE; requesting connection";
-    ExitIdleLocked();
-  } else if (new_state == GRPC_CHANNEL_READY) {
+  if (new_state == GRPC_CHANNEL_READY) {
     // If we transition back to READY state, restart the blackout period.
     // Skip this if this is the initial notification for this
     // endpoint (which happens whenever we get updated addresses and
@@ -942,6 +937,15 @@ void WeightedRoundRobin::WrrEndpointList::WrrEndpoint::OnStateUpdate(
   // If state changed, update state counters.
   if (!old_state.has_value() || *old_state != new_state) {
     wrr_endpoint_list->UpdateStateCountersLocked(old_state, new_state);
+  }
+  if (new_state == GRPC_CHANNEL_IDLE) {
+    GRPC_TRACE_LOG(weighted_round_robin_lb, INFO)
+        << "[WRR " << wrr << "] child " << this
+        << " reported IDLE; requesting connection";
+    ExitIdleLocked();
+    // If ExitIdleLocked() synchronously triggered a new state update,
+    // that re-entrant call already updated the aggregated policy state.
+    if (connectivity_state() != GRPC_CHANNEL_IDLE) return;
   }
   // Update the policy state.
   wrr_endpoint_list->MaybeUpdateAggregatedConnectivityStateLocked(status);
