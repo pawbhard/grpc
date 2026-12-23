@@ -728,6 +728,69 @@ TEST_F(OutlierDetectionTest,
   ExpectState(GRPC_CHANNEL_READY);
 }
 
+TEST_F(OutlierDetectionTest, SuccessRateDoesNotDoubleEjectOnLateInFlightRpc) {
+  constexpr std::array<absl::string_view, 3> kAddresses = {
+      "ipv4:127.0.0.1:443", "ipv4:127.0.0.1:444", "ipv4:127.0.0.1:445"};
+  absl::Status status = ApplyUpdate(
+      BuildUpdate(kAddresses, ConfigBuilder()
+                                  .SetSuccessRateStdevFactor(900)
+                                  .SetSuccessRateEnforcementPercentage(100)
+                                  .SetSuccessRateMinHosts(1)
+                                  .SetSuccessRateRequestVolume(1)
+                                  .SetMaxEjectionPercent(100)
+                                  .SetBaseEjectionTime(Duration::Seconds(25))
+                                  .SetMaxEjectionTime(Duration::Seconds(300))
+                                  .Build()),
+      lb_policy());
+  EXPECT_TRUE(status.ok()) << status;
+  auto picker = ExpectRoundRobinStartup(kAddresses);
+  ASSERT_NE(picker, nullptr);
+  // Rotate out call counters from ExpectRoundRobinStartup.
+  IncrementTimeBy(Duration::Seconds(10));
+  // First RR pass: fail on one endpoint, succeed on the other two.
+  auto failed_address = DoPickWithFailedCall(picker.get());
+  ASSERT_TRUE(failed_address.has_value());
+  DoPickWithSuccessfulCall(picker.get());
+  DoPickWithSuccessfulCall(picker.get());
+  // Second RR pass: hold an in-flight RPC on the failing endpoint across the
+  // ejection sweep, and succeed on the other two.
+  std::unique_ptr<LoadBalancingPolicy::SubchannelCallTrackerInterface>
+      in_flight_tracker;
+  auto in_flight_address =
+      ExpectPickComplete(picker.get(), {}, {}, &in_flight_tracker);
+  ASSERT_EQ(in_flight_address, failed_address);
+  ASSERT_NE(in_flight_tracker, nullptr);
+  DoPickWithSuccessfulCall(picker.get());
+  DoPickWithSuccessfulCall(picker.get());
+  // Advance 10s to trigger initial ejection (base_ejection_time=25s).
+  IncrementTimeBy(Duration::Seconds(10));
+  EXPECT_EQ(GetEnforcedEjectionCount("success_rate"), 1);
+  std::vector<absl::string_view> remaining_addresses;
+  for (const auto& addr : kAddresses) {
+    if (addr != *failed_address) remaining_addresses.push_back(addr);
+  }
+  picker = WaitForRoundRobinListChange(kAddresses, remaining_addresses);
+  ASSERT_NE(picker, nullptr);
+  // Complete the held in-flight RPC with failure while the endpoint is still
+  // ejected, and record successes on the healthy endpoints.
+  ReportCompletionToCallTracker(std::move(in_flight_tracker), *failed_address,
+                                absl::UnavailableError("late failure"));
+  DoPickWithSuccessfulCall(picker.get());
+  DoPickWithSuccessfulCall(picker.get());
+  // Advance 10s (10s since ejection < 25s). The already-ejected endpoint must
+  // be skipped: no second ejection and no multiplier bump.
+  IncrementTimeBy(Duration::Seconds(10));
+  EXPECT_EQ(GetEnforcedEjectionCount("success_rate"), 1);
+  ExpectQueueEmpty();
+  // Advance 10s (20s since ejection < 25s): still ejected.
+  IncrementTimeBy(Duration::Seconds(10));
+  ExpectQueueEmpty();
+  // Advance 10s (30s since ejection > 25s): unejects on schedule (proving
+  // multiplier stayed 1 instead of bumping to 2).
+  IncrementTimeBy(Duration::Seconds(10));
+  WaitForRoundRobinListChange(remaining_addresses, kAddresses);
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace grpc_core

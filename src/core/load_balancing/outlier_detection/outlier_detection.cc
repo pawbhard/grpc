@@ -918,9 +918,14 @@ void OutlierDetectionLb::EjectionTimer::OnTimerLocked() {
     // For each address, swap the call counter's buckets in that address's
     // map entry.
     endpoint_state->RotateBucket();
+    // Skip already-ejected endpoints so late-finishing RPCs cannot skew
+    // statistics or double-eject them.
+    if (endpoint_state->ejection_time().has_value()) {
+      ++ejected_host_count;
+      continue;
+    }
     // Gather data to run success rate algorithm or failure percentage
     // algorithm.
-    if (endpoint_state->ejection_time().has_value()) ++ejected_host_count;
     std::optional<std::pair<double, uint64_t>> host_success_rate_and_volume =
         endpoint_state->GetSuccessRateAndVolume();
     if (!host_success_rate_and_volume.has_value()) continue;
