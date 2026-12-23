@@ -29,6 +29,8 @@
 #include "src/core/util/json/json.h"
 #include "src/core/util/ref_counted_ptr.h"
 #include "src/core/util/ref_counted_string.h"
+#include "src/core/util/time.h"
+#include "src/core/util/work_serializer.h"
 #include "test/core/load_balancing/lb_policy_test_lib.h"
 #include "test/core/test_util/test_config.h"
 #include "gtest/gtest.h"
@@ -119,6 +121,128 @@ TEST_F(WeightedTargetTest, ConnectingDelayReason) {
   ExpectConnectingUpdate(
       "weighted_target: connecting to targets (num_targets=2 num_connecting=1 "
       "num_idle=0 num_transient_failure=1)");
+}
+
+TEST_F(WeightedTargetTest, DelayedRemovalTimerReactivationRace) {
+  constexpr absl::string_view kAddr0 = "ipv4:127.0.0.1:441";
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:442";
+  // Bring both target0 and target1 to READY.
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({MakeTargetEndpoint(kAddr0, "target0"),
+                                     MakeTargetEndpoint(kAddr1, "target1")},
+                                    MakeWeightedTargetConfig(
+                                        {{"target0", 1}, {"target1", 1}})),
+                        lb_policy()),
+            absl::OkStatus());
+  auto* sc0 = FindSubchannel(kAddr0);
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc0, nullptr);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc0->ConnectionRequested());
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=2 num_connecting=2 "
+      "num_idle=0 num_transient_failure=0)");
+  sc0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=2 num_connecting=2 "
+      "num_idle=0 num_transient_failure=0)");
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=2 num_connecting=2 "
+      "num_idle=0 num_transient_failure=0)");
+  sc0->SetConnectivityState(GRPC_CHANNEL_READY);
+  auto picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr0);
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  ASSERT_NE(picker, nullptr);
+  // Remove target0 from config, starting its 15-minute DelayedRemovalTimer.
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({MakeTargetEndpoint(kAddr1, "target1")},
+                                    MakeWeightedTargetConfig({{"target1", 1}})),
+                        lb_policy()),
+            absl::OkStatus());
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+  // pick_first re-reports READY asynchronously on update.
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+  // Race timer firing against target0 reactivation on the WorkSerializer:
+  // 1. Advance 15 minutes so the timer callback fires and enqueues
+  //    OnTimerLocked() behind this WorkSerializer callback.
+  // 2. Reactivate target0, which orphans the timer (Cancel() returns false
+  //    because the timer already fired).
+  work_serializer_->Run([&]() {
+    IncrementTimeBy(Duration::Minutes(15));
+    EXPECT_EQ(lb_policy()->UpdateLocked(BuildUpdate(
+                  {MakeTargetEndpoint(kAddr0, "target0"),
+                   MakeTargetEndpoint(kAddr1, "target1")},
+                  MakeWeightedTargetConfig({{"target0", 1}, {"target1", 1}}))),
+              absl::OkStatus());
+  });
+  DrainPendingWork();
+  // Drain READY updates from reactivation and child re-notifications.
+  ExpectState(GRPC_CHANNEL_READY);
+  ExpectState(GRPC_CHANNEL_READY);
+  ExpectState(GRPC_CHANNEL_READY);
+  // Fail target1. Because target0 was reactivated and must NOT have been
+  // evicted by the stale timer, weighted_target must remain READY and route
+  // picks to target0.
+  sc1->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                            absl::UnavailableError("sc1 failed"));
+  ExpectReresolutionRequest();
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr0);
+  ExpectReresolutionRequest();
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr0);
+}
+
+TEST_F(WeightedTargetTest, DelayedRemovalTimerRemovesDeactivatedTarget) {
+  constexpr absl::string_view kAddr0 = "ipv4:127.0.0.1:441";
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:442";
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({MakeTargetEndpoint(kAddr0, "target0"),
+                                     MakeTargetEndpoint(kAddr1, "target1")},
+                                    MakeWeightedTargetConfig(
+                                        {{"target0", 1}, {"target1", 1}})),
+                        lb_policy()),
+            absl::OkStatus());
+  auto* sc0 = FindSubchannel(kAddr0);
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc0, nullptr);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc0->ConnectionRequested());
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=2 num_connecting=2 "
+      "num_idle=0 num_transient_failure=0)");
+  sc0->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=2 num_connecting=2 "
+      "num_idle=0 num_transient_failure=0)");
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(
+      "weighted_target: connecting to targets (num_targets=2 num_connecting=2 "
+      "num_idle=0 num_transient_failure=0)");
+  sc0->SetConnectivityState(GRPC_CHANNEL_READY);
+  ExpectState(GRPC_CHANNEL_READY);
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  ExpectState(GRPC_CHANNEL_READY);
+  // Remove target0 and allow the 15-minute DelayedRemovalTimer to expire.
+  EXPECT_EQ(ApplyUpdate(BuildUpdate({MakeTargetEndpoint(kAddr1, "target1")},
+                                    MakeWeightedTargetConfig({{"target1", 1}})),
+                        lb_policy()),
+            absl::OkStatus());
+  auto picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+  // pick_first re-reports READY asynchronously on update.
+  picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+  IncrementTimeBy(Duration::Minutes(15));
+  // target0's child policy has been orphaned, so sc0 going IDLE triggers no
+  // reconnection or reresolution.
+  sc0->SetConnectivityState(GRPC_CHANNEL_IDLE);
+  EXPECT_FALSE(sc0->ConnectionRequested());
+  ExpectQueueEmpty();
 }
 
 }  // namespace

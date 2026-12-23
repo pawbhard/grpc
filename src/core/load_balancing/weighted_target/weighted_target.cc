@@ -489,12 +489,13 @@ void WeightedTargetLb::WeightedChild::DelayedRemovalTimer::Orphan() {
     weighted_child_->weighted_target_policy_->channel_control_helper()
         ->GetEventEngine()
         ->Cancel(*timer_handle_);
+    timer_handle_.reset();
   }
   Unref();
 }
 
 void WeightedTargetLb::WeightedChild::DelayedRemovalTimer::OnTimerLocked() {
-  GRPC_CHECK(timer_handle_.has_value());
+  if (!timer_handle_.has_value()) return;
   timer_handle_.reset();
   weighted_child_->weighted_target_policy_->targets_.erase(
       weighted_child_->name_);

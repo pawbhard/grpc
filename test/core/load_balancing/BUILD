@@ -252,6 +252,7 @@ grpc_cc_test(
         "//:grpc",
         "//:grpc_base",
         "//:ref_counted_ptr",
+        "//:work_serializer",
         "//src/core:channel_args",
         "//src/core:grpc_lb_address_filtering",
         "//src/core:grpc_lb_policy_pick_first",
@@ -259,6 +260,7 @@ grpc_cc_test(
         "//src/core:json",
         "//src/core:lb_policy",
         "//src/core:ref_counted_string",
+        "//src/core:time",
         "//test/core/test_util:grpc_test_util",
     ],
 )
