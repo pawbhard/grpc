@@ -23,15 +23,19 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "src/core/config/core_configuration.h"
 #include "src/core/lib/experiments/experiments.h"
 #include "src/core/lib/iomgr/exec_ctx.h"
+#include "src/core/load_balancing/delegating_helper.h"
 #include "src/core/load_balancing/lb_policy.h"
+#include "src/core/load_balancing/lb_policy_registry.h"
 #include "src/core/resolver/endpoint_addresses.h"
 #include "src/core/telemetry/metrics.h"
 #include "src/core/util/debug_location.h"
@@ -1743,6 +1747,147 @@ TEST_F(PickFirstHealthCheckingEnabledTest, UpdateWithReadyChannel) {
   // At this point, NumWatchers() should account for our
   // subchannel connectivity watcher and our health watcher.
   EXPECT_EQ(subchannel->NumWatchers(), 2);
+}
+
+class PickFirstReEntrancyTest : public PickFirstTest {
+ protected:
+  class ReEntrantUpdateHelper final
+      : public LoadBalancingPolicy::DelegatingChannelControlHelper {
+   public:
+    ReEntrantUpdateHelper(
+        std::unique_ptr<LoadBalancingPolicy::ChannelControlHelper> delegate,
+        std::function<void(grpc_connectivity_state)>* on_update_state)
+        : delegate_(std::move(delegate)), on_update_state_(on_update_state) {}
+
+    void UpdateState(
+        grpc_connectivity_state state, const absl::Status& status,
+        RefCountedPtr<LoadBalancingPolicy::SubchannelPicker> picker) override {
+      delegate_->UpdateState(state, status, std::move(picker));
+      if (*on_update_state_ != nullptr) (*on_update_state_)(state);
+    }
+
+   private:
+    ChannelControlHelper* parent_helper() const override {
+      return delegate_.get();
+    }
+
+    std::unique_ptr<LoadBalancingPolicy::ChannelControlHelper> delegate_;
+    std::function<void(grpc_connectivity_state)>* on_update_state_;
+  };
+
+  void SetUp() override {
+    PickFirstTest::SetUp();
+    // Replace lb_policy_ with one backed by ReEntrantUpdateHelper.
+    lb_policy_.reset();
+    auto fake_helper = std::make_unique<FakeHelper>(this);
+    helper_ = fake_helper.get();
+    auto helper = std::make_unique<ReEntrantUpdateHelper>(
+        std::move(fake_helper), &on_update_state_);
+    LoadBalancingPolicy::Args args = {work_serializer_, std::move(helper),
+                                      channel_args_};
+    lb_policy_ =
+        CoreConfiguration::Get().lb_policy_registry().CreateLoadBalancingPolicy(
+            lb_policy_name_, std::move(args));
+    GRPC_CHECK(lb_policy_ != nullptr);
+  }
+
+  void TearDown() override {
+    on_update_state_ = nullptr;
+    PickFirstTest::TearDown();
+  }
+
+  std::function<void(grpc_connectivity_state)> on_update_state_;
+};
+
+TEST_F(PickFirstReEntrancyTest, ReEntrantShutdownOnReadyInSelect) {
+  constexpr absl::string_view kAddr = "ipv4:127.0.0.1:443";
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* subchannel = FindSubchannel(kAddr);
+  ASSERT_NE(subchannel, nullptr);
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ", kAddr,
+                                      " (subchannel 1 of 1)"));
+  // Synchronously shut down pick_first inside UpdateState(READY) from Select().
+  bool shutdown_triggered = false;
+  on_update_state_ = [&](grpc_connectivity_state state) {
+    if (!shutdown_triggered && state == GRPC_CHANNEL_READY) {
+      shutdown_triggered = true;
+      lb_policy_.reset();
+    }
+  };
+  subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+  DrainPendingWork();
+  EXPECT_TRUE(shutdown_triggered);
+  EXPECT_EQ(lb_policy_, nullptr);
+}
+
+TEST_F(PickFirstReEntrancyTest, ReEntrantUpdateOnReadyInSelect) {
+  constexpr absl::string_view kAddr1 = "ipv4:127.0.0.1:443";
+  constexpr absl::string_view kAddr2 = "ipv4:127.0.0.1:444";
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr1}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* sc1 = FindSubchannel(kAddr1);
+  ASSERT_NE(sc1, nullptr);
+  EXPECT_TRUE(sc1->ConnectionRequested());
+  sc1->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ", kAddr1,
+                                      " (subchannel 1 of 1)"));
+  // Synchronously apply a disjoint update inside UpdateState(READY) from
+  // Select(). The new subchannel_list_ for kAddr2 must survive and not be
+  // destroyed by Select().
+  bool update_triggered = false;
+  on_update_state_ = [&](grpc_connectivity_state state) {
+    if (!update_triggered && state == GRPC_CHANNEL_READY) {
+      update_triggered = true;
+      EXPECT_EQ(lb_policy_->UpdateLocked(
+                    BuildUpdate({kAddr2}, MakePickFirstConfig())),
+                absl::OkStatus());
+    }
+  };
+  sc1->SetConnectivityState(GRPC_CHANNEL_READY);
+  auto picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_TRUE(update_triggered);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr1);
+  auto* sc2 = FindSubchannel(kAddr2);
+  ASSERT_NE(sc2, nullptr);
+  ExpectStateAndQueuingPicker(
+      GRPC_CHANNEL_IDLE,
+      "pick_first: resolver update removed connected address; waiting for "
+      "exit-idle signal to reconnect");
+}
+
+TEST_F(PickFirstReEntrancyTest, ReEntrantShutdownOnConnectingDisconnect) {
+  constexpr absl::string_view kAddr = "ipv4:127.0.0.1:443";
+  EXPECT_EQ(
+      ApplyUpdate(BuildUpdate({kAddr}, MakePickFirstConfig()), lb_policy()),
+      absl::OkStatus());
+  auto* subchannel = FindSubchannel(kAddr);
+  ASSERT_NE(subchannel, nullptr);
+  EXPECT_TRUE(subchannel->ConnectionRequested());
+  subchannel->SetConnectivityState(GRPC_CHANNEL_CONNECTING);
+  ExpectConnectingUpdate(absl::StrCat("pick_first: connecting to ", kAddr,
+                                      " (subchannel 1 of 1)"));
+  subchannel->SetConnectivityState(GRPC_CHANNEL_READY);
+  auto picker = ExpectState(GRPC_CHANNEL_READY);
+  EXPECT_EQ(ExpectPickComplete(picker.get()), kAddr);
+  // Synchronously shut down pick_first inside UpdateState(CONNECTING) when the
+  // selected subchannel disconnects with TRANSIENT_FAILURE.
+  bool shutdown_triggered = false;
+  on_update_state_ = [&](grpc_connectivity_state state) {
+    if (!shutdown_triggered && state == GRPC_CHANNEL_CONNECTING) {
+      shutdown_triggered = true;
+      lb_policy_.reset();
+    }
+  };
+  subchannel->SetConnectivityState(GRPC_CHANNEL_TRANSIENT_FAILURE,
+                                   absl::UnavailableError("disconnected"));
+  DrainPendingWork();
+  EXPECT_TRUE(shutdown_triggered);
+  EXPECT_EQ(lb_policy_, nullptr);
 }
 
 }  // namespace

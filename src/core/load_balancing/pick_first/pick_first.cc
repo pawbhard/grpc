@@ -734,28 +734,12 @@ void PickFirst::SubchannelList::SubchannelData::SubchannelState::Select() {
       << "Pick First " << pick_first_.get() << " selected subchannel "
       << subchannel_.get();
   GRPC_CHECK_NE(subchannel_data_, nullptr);
-  pick_first_->UnsetSelectedSubchannel();  // Cancel health watch, if any.
-  pick_first_->selected_ = std::move(subchannel_data_->subchannel_state_);
-  // If health checking is enabled, start the health watch, but don't
-  // report a new picker -- we want to stay in CONNECTING while we wait
-  // for the health status notification.
-  // If health checking is NOT enabled, report READY.
-  if (pick_first_->enable_health_watch_) {
-    GRPC_TRACE_LOG(pick_first, INFO)
-        << "[PF " << pick_first_.get() << "] starting health watch";
-    auto watcher = std::make_unique<HealthWatcher>(
-        pick_first_.Ref(DEBUG_LOCATION, "HealthWatcher"),
-        subchannel_data_->subchannel_list_->resolution_note_);
-    pick_first_->health_watcher_ = watcher.get();
-    auto health_data_watcher = MakeHealthCheckWatcher(
-        pick_first_->work_serializer(),
-        subchannel_data_->subchannel_list_->args_, std::move(watcher));
-    pick_first_->health_data_watcher_ = health_data_watcher.get();
-    subchannel_->AddDataWatcher(std::move(health_data_watcher));
-  } else {
-    pick_first_->UpdateState(GRPC_CHANNEL_READY, absl::OkStatus(),
-                             MakeRefCounted<Picker>(subchannel_));
-  }
+  // Hold local strong refs before invoking callbacks that could re-entrantly
+  // shut down or update PickFirst and orphan this SubchannelState.
+  RefCountedPtr<PickFirst> pick_first = pick_first_;
+  RefCountedPtr<SubchannelInterface> subchannel = subchannel_;
+  pick_first->UnsetSelectedSubchannel();  // Cancel health watch, if any.
+  pick_first->selected_ = std::move(subchannel_data_->subchannel_state_);
   // Report successful connection.
   // We consider it a successful connection attempt only if the
   // previous state was CONNECTING.  In particular, we don't want to
@@ -763,16 +747,41 @@ void PickFirst::SubchannelList::SubchannelData::SubchannelState::Select() {
   // existing connection already in state READY.
   if (subchannel_data_->connectivity_state_ == GRPC_CHANNEL_CONNECTING) {
     auto& stats_plugins =
-        pick_first_->channel_control_helper()->GetStatsPluginGroup();
+        pick_first->channel_control_helper()->GetStatsPluginGroup();
     stats_plugins.AddCounter(
         kMetricConnectionAttemptsSucceeded, 1,
-        {pick_first_->channel_control_helper()->GetTarget()}, {});
+        {pick_first->channel_control_helper()->GetTarget()}, {});
+  }
+  // Prepare health watcher before clearing subchannel_list_, if needed.
+  std::unique_ptr<SubchannelInterface::DataWatcherInterface>
+      health_data_watcher;
+  if (pick_first->enable_health_watch_) {
+    GRPC_TRACE_LOG(pick_first, INFO)
+        << "[PF " << pick_first.get() << "] starting health watch";
+    auto watcher = std::make_unique<HealthWatcher>(
+        pick_first.Ref(DEBUG_LOCATION, "HealthWatcher"),
+        subchannel_data_->subchannel_list_->resolution_note_);
+    pick_first->health_watcher_ = watcher.get();
+    health_data_watcher = MakeHealthCheckWatcher(
+        pick_first->work_serializer(),
+        subchannel_data_->subchannel_list_->args_, std::move(watcher));
+    pick_first->health_data_watcher_ = health_data_watcher.get();
   }
   // Drop our pointer to subchannel_data_, so that we know not to
   // interact with it on subsequent connectivity state updates.
   subchannel_data_ = nullptr;
-  // Clean up subchannel list.
-  pick_first_->subchannel_list_.reset();
+  // Clean up subchannel list before invoking external callbacks.
+  pick_first->subchannel_list_.reset();
+  // If health checking is enabled, start the health watch, but don't
+  // report a new picker -- we want to stay in CONNECTING while we wait
+  // for the health status notification.
+  // If health checking is NOT enabled, report READY.
+  if (health_data_watcher != nullptr) {
+    subchannel->AddDataWatcher(std::move(health_data_watcher));
+  } else {
+    pick_first->UpdateState(GRPC_CHANNEL_READY, absl::OkStatus(),
+                            MakeRefCounted<Picker>(std::move(subchannel)));
+  }
 }
 
 void PickFirst::SubchannelList::SubchannelData::SubchannelState::
@@ -802,20 +811,22 @@ void PickFirst::SubchannelList::SubchannelData::SubchannelState::
   }
   // We aren't trying to connect, so we must be the selected subchannel.
   GRPC_CHECK_EQ(pick_first_->selected_.get(), this);
+  RefCountedPtr<PickFirst> pick_first = pick_first_;
   GRPC_TRACE_LOG(pick_first, INFO)
-      << "Pick First " << pick_first_.get()
+      << "Pick First " << pick_first.get()
       << " selected subchannel connectivity changed to "
       << ConnectivityStateName(new_state);
   // Any state change is considered to be a failure of the existing
   // connection.  Report the failure.
   auto& stats_plugins =
-      pick_first_->channel_control_helper()->GetStatsPluginGroup();
+      pick_first->channel_control_helper()->GetStatsPluginGroup();
   stats_plugins.AddCounter(kMetricDisconnections, 1,
-                           {pick_first_->channel_control_helper()->GetTarget()},
+                           {pick_first->channel_control_helper()->GetTarget()},
                            {});
   // TODO(roth): We may want to request re-resolution in
   // ExitIdleLocked() instead, at least if we go IDLE below.
-  pick_first_->channel_control_helper()->RequestReresolution();
+  pick_first->channel_control_helper()->RequestReresolution();
+  if (pick_first->shutdown_ || pick_first->selected_.get() != this) return;
   // If the subchannel went to CONNECTING or TRANSIENT_FAILURE, we go
   // back to CONNECTING and start a new Happy Eyeballs pass.
   // Otherwise, go IDLE.
@@ -825,11 +836,12 @@ void PickFirst::SubchannelList::SubchannelData::SubchannelState::
         absl::StrCat("pick_first: connection to ", subchannel_->address(),
                      " disconnected (", ConnectivityStateName(new_state), ", ",
                      status.ToString(), "); attempting to reconnect");
-    pick_first_->UpdateState(
+    pick_first->UpdateState(
         GRPC_CHANNEL_CONNECTING, absl::OkStatus(),
         MakeRefCounted<QueuePicker>(nullptr, kDelayTypeConnecting,
                                     std::move(reason)));
-    pick_first_->AttemptToConnectUsingLatestUpdateArgsLocked();
+    if (pick_first->shutdown_ || pick_first->selected_.get() != this) return;
+    pick_first->AttemptToConnectUsingLatestUpdateArgsLocked();
     // Unset the selected subchannel, so that when we see the initial
     // connectivity state notifications for the subchannels in the new
     // subchannel list, we don't think it was caused by a resolver
@@ -839,9 +851,11 @@ void PickFirst::SubchannelList::SubchannelData::SubchannelState::
     // which will have taken a new ref to the originally selected
     // subchannel.  This ensures that we don't destroy and recreate the
     // subchannel, thus preserving the backoff state inside the subchannel.
-    pick_first_->UnsetSelectedSubchannel();
+    if (pick_first->selected_.get() == this) {
+      pick_first->UnsetSelectedSubchannel();
+    }
   } else {
-    pick_first_->GoIdle(
+    pick_first->GoIdle(
         "pick_first: connection closed; waiting for exit-idle signal to "
         "reconnect");
   }
